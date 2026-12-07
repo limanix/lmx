@@ -192,7 +192,7 @@ fn operations(supervisor: &SupervisorApi) -> Vec<Operation> {
     page.items
         .iter()
         .filter_map(|task| {
-            let TaskWorkload::Extension(workload) = task.spec().workload() else {
+            let TaskWorkload::Routed(workload) = task.spec().workload() else {
                 return None;
             };
             (workload.api_version() == API_VERSION && launch::runs(task.status())).then(|| {
