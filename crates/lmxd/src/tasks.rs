@@ -1,10 +1,10 @@
 //! Workload kinds of `lmxd` and the runner that executes them.
 //!
 //! Every operation of `lmxd` is a Solti task whose kind lives under [`API_VERSION`]. Each kind runs
-//! one program. The runner turns such a task into a `solti.io/v1` subprocess task and builds it with
-//! a private subprocess runner, which clears the environment, owns the process group and captures
-//! the output. The private runner is not registered with the supervisor, so no task can name an
-//! arbitrary program.
+//! one program. The runner turns such a task into an `exec.solti.io/v1` subprocess task and builds
+//! it with a private subprocess runner, which clears the environment, owns the process group and
+//! captures the output. The private runner is not registered with the supervisor, so no task can
+//! name an arbitrary program.
 
 use std::{fs, sync::Arc};
 
@@ -13,12 +13,11 @@ use serde_json::{Value, json};
 use solti::{
     exec::{
         ExecError,
-        subprocess::{SubprocessRunner, register_subprocess_runner},
+        subprocess::{
+            SubprocessMode, SubprocessRunner, SubprocessSpec, register_subprocess_runner,
+        },
     },
-    model::{
-        ExtensionWorkload, Flag, ModelResult, SubprocessMode, SubprocessSpec, Task, TaskEnv,
-        TaskWorkload, WorkloadTypeMeta,
-    },
+    model::{Flag, ModelResult, Task, TaskEnv, TaskWorkload, Workload, WorkloadDecl},
     runner::{
         BuildCancellation, BuildContext, BuildScope, RouterError, RunId, Runner, RunnerCatalog,
         RunnerError, RunnerRouter, async_trait,
@@ -176,7 +175,7 @@ pub(crate) fn finalize() -> ModelResult<TaskWorkload> {
 
 /// Workload of `kind` with `spec`.
 fn extension(kind: Kind, spec: Value) -> ModelResult<TaskWorkload> {
-    ExtensionWorkload::new(API_VERSION, kind.name(), spec).map(TaskWorkload::Extension)
+    Workload::new(API_VERSION, kind.name(), spec).map(TaskWorkload::Routed)
 }
 
 /// What the runner needs to turn a task into a process.
@@ -325,10 +324,10 @@ impl Runner for LmxRunner {
         "lmx"
     }
 
-    fn workload_types(&self) -> Vec<WorkloadTypeMeta> {
+    fn workload_types(&self) -> Vec<WorkloadDecl> {
         Kind::ALL
             .into_iter()
-            .map(|kind| WorkloadTypeMeta::new(API_VERSION, kind.name()).expect("valid kind"))
+            .map(|kind| WorkloadDecl::object(API_VERSION, kind.name()))
             .collect()
     }
 
@@ -340,17 +339,17 @@ impl Runner for LmxRunner {
         cancellation: &BuildCancellation,
         scope: &mut BuildScope,
     ) -> Result<TaskRef, RunnerError> {
-        let TaskWorkload::Extension(workload) = task.spec().workload() else {
+        let TaskWorkload::Routed(workload) = task.spec().workload() else {
             return Err(RunnerError::InvalidSpec("not an lmxd workload".into()));
         };
         let kind = Kind::from_name(workload.kind())
             .ok_or_else(|| RunnerError::InvalidSpec(format!("unknown kind {}", workload.kind())))?;
-        let Process { program, args, env } = process(kind, workload.spec(), &self.setup)?;
+        let Process { program, args, env } = process(kind, workload.body(), &self.setup)?;
         let mut task_env = TaskEnv::new();
         for (name, value) in env {
             task_env.push(name, value);
         }
-        let subprocess = TaskWorkload::Subprocess(SubprocessSpec::new(
+        let subprocess = TaskWorkload::from_body(&SubprocessSpec::new(
             SubprocessMode::Command {
                 command: program,
                 args,
@@ -358,7 +357,8 @@ impl Runner for LmxRunner {
             task_env,
             None,
             Flag::enabled(),
-        ));
+        ))
+        .map_err(|error| RunnerError::InvalidSpec(error.to_string()))?;
         let derived = Task::from_parts(
             task.type_meta().clone(),
             task.metadata().clone(),
@@ -616,7 +616,11 @@ printf '%s\n' \
             assert_eq!(Kind::from_name(kind.name()), Some(kind));
             let task = format!("{}-12", kind.task_prefix());
             assert_eq!(Kind::of_task(&task), Some(kind));
-            assert!(WorkloadTypeMeta::new(API_VERSION, kind.name()).is_ok());
+            assert!(
+                WorkloadDecl::object(API_VERSION, kind.name())
+                    .workload_type()
+                    .is_ok()
+            );
         }
         assert_eq!(Kind::of_task("system-apply"), None);
         assert_eq!(Kind::of_task("system-apply-x"), None);
