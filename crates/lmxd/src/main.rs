@@ -28,7 +28,7 @@ use lmx_ipc::SOCKET_PATH;
 use lmx_model::{CONFIG_PATH, Config};
 use lmxd::{Daemon, GuardSchedule, ObserverSchedule, Options};
 use sd_notify::NotifyState;
-use solti::observe::{LoggerConfig, LoggerFormat, init_logger};
+use solti::logging::Logger;
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
@@ -95,16 +95,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Logs to journald under systemd and to standard error otherwise.
 fn logging() {
-    let format = if std::env::var_os("JOURNAL_STREAM").is_some() {
-        LoggerFormat::Journald
+    let logger = if std::env::var_os("JOURNAL_STREAM").is_some() {
+        Logger::journald().with_field_prefix(None)
     } else {
-        LoggerFormat::Text
+        Logger::text()
     };
-    if let Err(error) = init_logger(&LoggerConfig {
-        format,
-        journald_field_prefix: None,
-        ..LoggerConfig::default()
-    }) {
+    if let Err(error) = logger.install() {
         eprintln!("lmxd: logging is unavailable: {error}");
     }
 }

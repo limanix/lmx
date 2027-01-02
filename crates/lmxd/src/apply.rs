@@ -12,7 +12,6 @@ use std::{
         Arc, Mutex as SyncMutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use lmx_model::{
@@ -20,29 +19,26 @@ use lmx_model::{
     OutputStream,
 };
 use serde_json::{Map, Value};
-use solti::{
-    core::SupervisorApi,
-    model::{AdmissionPolicy, TaskId, TaskPhase},
-};
+use solti::runtime::{Record, Stream};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::{
-    capture::{Capture, Line},
+    capture::Capture,
     environment,
-    launch::{self, Ended, Placement},
+    launch::{self, Ended, Tasks},
     paths::{self, MOUNT_READ, Paths},
     store::Store,
-    tasks::{self, Kind},
+    tasks::{Kind, Operation},
 };
-
-/// Slot of the system tasks.
-pub(crate) const SYSTEM_SLOT: &str = "system";
 
 /// Messages kept for a follower that falls behind; older ones are reported as lagged.
 const BACKLOG: usize = 1024;
 
+/// Keep the same 4 KiB prefix per output event as earlier LMX releases.
+const OUTPUT_PREFIX: usize = 4096;
+
 /// What `nix` prints, in lowercase, when the disk is full.
-const DISK_FULL: &str = "no space left on device";
+const DISK_FULL: &[u8] = b"no space left on device";
 
 /// A message to the followers of an apply.
 #[derive(Clone, Debug)]
@@ -84,8 +80,8 @@ pub(crate) struct Run {
     progress: SyncMutex<Progress>,
     /// Becomes `true` when the apply is cancelled.
     cancelled: watch::Sender<bool>,
-    /// The `SystemApply` task, once it exists.
-    task: SyncMutex<Option<TaskId>>,
+    /// Set directly by the output sink, even if every follower lagged.
+    full: AtomicBool,
 }
 
 impl Run {
@@ -100,7 +96,7 @@ impl Run {
                 outcome: None,
             }),
             cancelled: watch::Sender::new(false),
-            task: SyncMutex::new(None),
+            full: AtomicBool::new(false),
         }
     }
 
@@ -140,12 +136,37 @@ impl Run {
         *self.cancelled.borrow()
     }
 
-    /// The `SystemApply` task, once it exists.
-    fn task(&self) -> Option<TaskId> {
-        self.task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// Observe cancellation even when the request preceded subscription.
+    async fn cancelled(&self) {
+        let mut cancel = self.cancelled.subscribe();
+        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+    }
+
+    /// Report lines the process reader had to discard whole.
+    pub(crate) fn skipped(&self, skipped: u64) {
+        self.event(ApplyEvent::Lagged { skipped });
+    }
+
+    /// Inspect the complete accepted line before bounding the followers' copy.
+    pub(crate) fn forward(&self, record: Record<'_>) {
+        let stream = match record.stream {
+            Stream::Stderr => OutputStream::Stderr,
+            Stream::Stdout => OutputStream::Stdout,
+            _ => return,
+        };
+        if record
+            .bytes
+            .windows(DISK_FULL.len())
+            .any(|part| part.eq_ignore_ascii_case(DISK_FULL))
+        {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        let end = record.bytes.len().min(OUTPUT_PREFIX);
+        self.event(ApplyEvent::Output {
+            stream,
+            line: String::from_utf8_lossy(&record.bytes[..end]).into_owned(),
+            truncated: end < record.bytes.len(),
+        });
     }
 }
 
@@ -171,12 +192,10 @@ fn decide<'a>(requested: &str, running: Option<&'a Arc<Run>>) -> Decision<'a> {
 
 /// Applies generations, one at a time.
 pub(crate) struct Applier {
-    /// Supervisor of the build task.
-    supervisor: Arc<SupervisorApi>,
+    /// Runner of the build task.
+    runner: Arc<Tasks>,
     /// Store operations, for the reserve before a build.
     store: Arc<Store>,
-    /// Copies of the build's output.
-    capture: Arc<Capture>,
     /// Guest locations.
     paths: Paths,
     /// Group of the installed environment files.
@@ -185,23 +204,16 @@ pub(crate) struct Applier {
     created: AtomicU64,
     /// The latest apply.
     current: Mutex<Option<Arc<Run>>>,
-    /// Set when `lmxd` stops; an apply that ends from then on says so instead of how its task ended.
+    /// Closes admission and reports interrupted applies as owner unavailable.
     stopping: AtomicBool,
 }
 
 impl Applier {
-    /// An applier that runs its builds in `supervisor`.
-    pub(crate) fn new(
-        supervisor: Arc<SupervisorApi>,
-        store: Arc<Store>,
-        capture: Arc<Capture>,
-        paths: Paths,
-        gid: u32,
-    ) -> Self {
+    /// An applier that runs its builds in `runner`.
+    pub(crate) fn new(runner: Arc<Tasks>, store: Arc<Store>, paths: Paths, gid: u32) -> Self {
         Self {
-            supervisor,
+            runner,
             store,
-            capture,
             paths,
             gid,
             created: AtomicU64::new(0),
@@ -217,9 +229,15 @@ impl Applier {
     pub(crate) async fn apply(self: &Arc<Self>, generation: &str) -> Result<Joined, ErrorBody> {
         let mut current = self.current.lock().await;
         loop {
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
             let (located, requested) = (self.paths.clone(), generation.to_owned());
-            let inputs = paths::blocking(move || located.candidate(&requested))
-                .await
+            let inputs = paths::blocking(move || located.candidate(&requested)).await;
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+            let inputs = inputs
                 .ok_or_else(|| unanswered(generation))?
                 .map_err(|found| mismatch(generation, found.as_deref()))?;
             let running = current.clone().filter(|run| run.running());
@@ -249,18 +267,20 @@ impl Applier {
         CancelApply { cancelled: true }
     }
 
-    /// Marks `lmxd` as stopping, before the supervisor cancels the tasks.
-    pub(crate) fn stopping(&self) {
+    /// Closes admission and waits for the last apply, even without followers.
+    /// A completed build still installs its environment before publishing the outcome.
+    pub(crate) async fn shutdown(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+        let current = self.current.lock().await.clone();
+        if let Some(run) = current.filter(|run| run.running()) {
+            self.stop(&run).await;
+        }
     }
 
     /// Cancels `run`, and its build task once it exists, and waits until the run has an outcome.
     async fn stop(&self, run: &Run) {
         let joined = run.join();
         run.cancelled.send_replace(true);
-        if let Some(task) = run.task() {
-            let _ = self.supervisor.cancel_task(&task).await;
-        }
         if let Joined::Following(mut messages) = joined {
             loop {
                 match messages.recv().await {
@@ -297,10 +317,7 @@ impl Applier {
         });
 
         if outcome.is_err() && self.stopping.load(Ordering::Relaxed) {
-            outcome = Err(failure(
-                ErrorCode::OwnerUnavailable,
-                "lmxd stopped before the apply ended; apply the generation again.".into(),
-            ));
+            outcome = Err(stopped());
         }
         match &outcome {
             Ok(_) => tracing::info!(
@@ -328,7 +345,7 @@ impl Applier {
     }
 
     /// Reserve and build, then finish installing the environment after a successful build.
-    async fn steps(&self, run: &Run) -> Result<Apply, ErrorBody> {
+    async fn steps(&self, run: &Arc<Run>) -> Result<Apply, ErrorBody> {
         stop_if_cancelled(run)?;
         environment::validate(&run.inputs).map_err(environment_failed)?;
 
@@ -336,7 +353,6 @@ impl Applier {
             phase: ApplyPhase::Reserve,
         });
 
-        let mut cancel = run.cancelled.subscribe();
         tokio::select! {
             reserved = self.store.reserve() => {
                 if let Err(warning) = reserved {
@@ -346,7 +362,7 @@ impl Applier {
                     });
                 }
             }
-            _ = cancel.wait_for(|cancelled| *cancelled) => return Err(cancelled()),
+            () = run.cancelled() => return Err(cancelled()),
         }
 
         run.event(ApplyEvent::Phase {
@@ -366,26 +382,21 @@ impl Applier {
     }
 
     /// Runs `nixos-rebuild boot` and passes its output to the followers.
-    async fn build(&self, run: &Run) -> Result<Apply, ErrorBody> {
+    async fn build(&self, run: &Arc<Run>) -> Result<Apply, ErrorBody> {
+        stop_if_cancelled(run)?;
         let name = run.name.as_str();
-        let mut lines = self.capture.listen(name);
-        let placement = Placement {
-            slot: SYSTEM_SLOT,
-            admission: AdmissionPolicy::Queue,
-            timeout: Duration::MAX,
-        };
-        let started = match tasks::apply(&run.generation) {
-            Ok(workload) => launch::start(&self.supervisor, name, workload, placement).await,
-            Err(error) => Err(error.to_string()),
-        };
-        let task = started.map_err(|error| {
-            self.capture.forget(name);
+        let task = launch::start(
+            &self.runner,
+            name,
+            Operation::Apply(run.generation.clone()),
+            Capture::Build(Arc::clone(run)),
+        )
+        .map_err(|error| {
             failure(
                 ErrorCode::ApplyBuildFailed,
                 format!("The build cannot start: {error}"),
             )
         })?;
-        *run.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task.clone());
         tracing::info!(
             lmx_task = name,
             lmx_kind = Kind::SystemApply.name(),
@@ -393,47 +404,23 @@ impl Applier {
             "building generation {}",
             run.generation
         );
-        if run.is_cancelled() {
-            let _ = self.supervisor.cancel_task(&task).await;
-        }
-
-        let mut full = false;
-        let finished = launch::finished(&self.supervisor, &task);
-        tokio::pin!(finished);
-        let result = loop {
-            tokio::select! {
-                result = &mut finished => break result,
-                Some(line) = lines.recv() => full |= forward(run, line),
-            }
+        let result = tokio::select! {
+            biased;
+            () = run.cancelled() => {
+                task.cancel();
+                launch::finished(&task).await
+            },
+            finished = launch::finished(&task) => finished,
         };
-        self.capture.forget(name);
-        while let Ok(line) = lines.try_recv() {
-            full |= forward(run, line);
-        }
-
         match result {
             Ok(()) => Ok(restart_required(&run.generation)),
-            Err(ended) if run.is_cancelled() || ended.phase == TaskPhase::Canceled => {
-                Err(cancelled())
-            }
-            Err(ended) => Err(build_failed(&ended, self.store.shortage(full))),
+            Err(ended) if run.is_cancelled() || ended.cancelled => Err(cancelled()),
+            Err(ended) => Err(build_failed(
+                &ended,
+                self.store.shortage(run.full.load(Ordering::Relaxed)),
+            )),
         }
     }
-}
-
-/// Passes a line of the build to the followers; returns whether it says the disk is full.
-fn forward(run: &Run, line: Line) -> bool {
-    let full = line.text.to_lowercase().contains(DISK_FULL);
-    run.event(ApplyEvent::Output {
-        stream: if line.stderr {
-            OutputStream::Stderr
-        } else {
-            OutputStream::Stdout
-        },
-        line: line.text,
-        truncated: line.truncated,
-    });
-    full
 }
 
 /// The answer for a generation that is built and needs a restart.
@@ -497,6 +484,14 @@ fn cancelled() -> ErrorBody {
     failure(ErrorCode::ApplyCancelled, "The apply was cancelled.".into())
 }
 
+/// The owner stopped before it could accept or complete the apply.
+fn stopped() -> ErrorBody {
+    failure(
+        ErrorCode::OwnerUnavailable,
+        "lmxd stopped before the apply ended; apply the generation again.".into(),
+    )
+}
+
 /// Stops the apply when it was cancelled.
 fn stop_if_cancelled(run: &Run) -> Result<(), ErrorBody> {
     if run.is_cancelled() {
@@ -528,6 +523,69 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_detached_successful_build_to_install_its_environment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs, os::unix::fs::MetadataExt, time::Duration};
+
+        let root = tempfile::tempdir()?;
+        let paths = Paths::new(root.path().into());
+        let inputs = paths.generation("g1").expect("valid generation");
+        fs::create_dir_all(inputs.join("flake"))?;
+        fs::write(inputs.join("flake/runtime.json"), r#"{"generation":"g1"}"#)?;
+        fs::write(inputs.join("environment"), "A=1")?;
+        fs::write(inputs.join("environment.sh"), "export A=1")?;
+
+        // Simulate a build which has committed when the stop request reaches it.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&started);
+        let runner = Arc::new(Tasks::new(
+            move |ctx: solti::Context, _: crate::tasks::Input| {
+                signal.notify_one();
+                async move {
+                    ctx.cancelled().await;
+                    Ok(())
+                }
+            },
+            Default::default(),
+        )?);
+        let store = Arc::new(Store::new(
+            Arc::clone(&runner),
+            lmx_model::DiskPolicy {
+                minimum_percent: 0,
+                collect_percent: 0,
+            },
+            Arc::new(|| Err("no usage available".into())),
+        ));
+        let applier = Arc::new(Applier::new(
+            Arc::clone(&runner),
+            store,
+            paths.clone(),
+            root.path().metadata()?.gid(),
+        ));
+        drop(applier.apply("g1").await.expect("accepted"));
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, started.notified()).await?;
+        tokio::time::timeout(limit, applier.shutdown()).await?;
+        let run = applier
+            .current
+            .lock()
+            .await
+            .clone()
+            .expect("accepted apply");
+        assert!(matches!(run.join(), Joined::Done(Ok(_))));
+        assert_eq!(
+            fs::read_to_string(paths.environment().join("environment"))?,
+            "A=1"
+        );
+        assert_eq!(
+            applier.apply("g1").await.expect_err("closed").code,
+            ErrorCode::OwnerUnavailable
+        );
+        runner.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn decides_between_join_replace_and_start() {
@@ -563,7 +621,7 @@ mod tests {
     #[test]
     fn a_failed_build_reports_its_exit_status() {
         let ended = Ended {
-            phase: TaskPhase::Exhausted,
+            cancelled: false,
             exit_code: Some(1),
             message: "process exited with non-zero code: 1".into(),
         };

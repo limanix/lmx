@@ -12,10 +12,7 @@ use lmx_ipc::{
 };
 use lmx_model::{Apply, ApplyEvent, ApplyState, Condition, ErrorBody, ErrorCode, Operation, Owner};
 use serde_json::Map;
-use solti::{
-    core::SupervisorApi,
-    model::{TaskQuery, TaskWorkload},
-};
+use solti::runner::Phase;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -23,11 +20,11 @@ use tonic::{Request, Response, Status};
 use crate::{
     apply::{Applier, Joined, Message},
     auth::{self, Peer},
-    launch,
+    launch::Tasks,
     observer::{self, Finalize, Health, Observer},
     paths::{self, Paths},
     store::Store,
-    tasks::API_VERSION,
+    tasks::Kind,
 };
 
 /// Events buffered for a follower whose connection is slow.
@@ -43,8 +40,8 @@ pub(crate) struct OwnerService {
     pub(crate) observer: Option<Arc<Observer>>,
     /// Guest locations.
     pub(crate) paths: Paths,
-    /// Supervisor whose tasks are the operations.
-    pub(crate) supervisor: Arc<SupervisorApi>,
+    /// Shared execution slots.
+    pub(crate) runner: Arc<Tasks>,
     /// User `lmxd` runs as.
     pub(crate) own_uid: u32,
 }
@@ -85,7 +82,7 @@ impl proto::owner_server::Owner for OwnerService {
         let owner = Owner {
             version: env!("CARGO_PKG_VERSION").into(),
             conditions: self.conditions().await,
-            operations: operations(&self.supervisor),
+            operations: operations(&self.runner),
         };
         Ok(Response::new(owner.into()))
     }
@@ -184,30 +181,27 @@ fn denied(message: &str) -> ErrorBody {
     }
 }
 
-/// Pending and running tasks of `lmxd`, without those their runner could not build.
-fn operations(supervisor: &SupervisorApi) -> Vec<Operation> {
-    let Ok(page) = supervisor.query_tasks(&TaskQuery::new().with_active()) else {
-        return Vec::new();
-    };
-    page.items
-        .iter()
-        .filter_map(|task| {
-            let TaskWorkload::Routed(workload) = task.spec().workload() else {
-                return None;
+/// Map active tasks to the established owner API labels.
+fn operations(runner: &Tasks) -> Vec<Operation> {
+    runner
+        .active()
+        .into_iter()
+        .filter_map(|job| {
+            let kind = Kind::of_task(&job.name)?;
+            let phase = match job.phase {
+                Phase::Queued => "pending",
+                Phase::Running => "running",
             };
-            (workload.api_version() == API_VERSION && launch::runs(task.status())).then(|| {
-                Operation {
-                    task: task.name().to_string(),
-                    kind: workload.kind().to_owned(),
-                    phase: task.status().phase().to_string(),
-                    created_at: task
-                        .metadata()
-                        .creation_timestamp()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |since| {
-                            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-                        }),
-                }
+            Some(Operation {
+                task: job.name,
+                kind: kind.name().into(),
+                phase: phase.into(),
+                created_at: job
+                    .created_at
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    }),
             })
         })
         .collect()

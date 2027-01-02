@@ -20,29 +20,14 @@ use std::{
 use lmx_model::{
     CONVERGED, Condition, DEGRADED, FINALIZE_FAILED, Generations, OUT_OF_DATE, RESTART_REQUIRED,
 };
-use solti::{
-    core::SupervisorApi,
-    model::{AdmissionPolicy, ModelResult, TaskWorkload},
-};
 
 use crate::{
-    apply::SYSTEM_SLOT,
-    capture::Capture,
-    launch::{self, Placement},
+    capture::{Capture, LastLine},
+    launch::{self, Tasks},
     paths::{self, MOUNT_READ, Paths},
     store::Store,
-    tasks::{self, Kind, Priority},
+    tasks::{Kind, Operation, Priority},
 };
-
-/// Slot of the health check, apart from the system slot so an apply never waits for it.
-const HEALTH_SLOT: &str = "health";
-
-/// Longest a health check may run; a check that hangs, such as on a stuck mount, fails.
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-
-/// Longest a finalize may run: well within the 10 minutes the host waits after a restart, for a
-/// stuck finalize to be reported as failed before that wait ends.
-const FINALIZE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// When the observer looks at the generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,12 +84,10 @@ pub(crate) enum Finalize {
 
 /// Watches the booted generation.
 pub(crate) struct Observer {
-    /// Supervisor of the check and finalize tasks.
-    supervisor: Arc<SupervisorApi>,
+    /// Runner of the check and finalize tasks.
+    runner: Arc<Tasks>,
     /// Store operations, for the collection after finalize.
     store: Arc<Store>,
-    /// Copies of the tasks' output, for failure reasons.
-    capture: Arc<Capture>,
     /// Guest locations.
     paths: Paths,
     /// Home of the development account, which must be mounted.
@@ -118,18 +101,11 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
-    /// An observer that runs its tasks in `supervisor`.
-    pub(crate) fn new(
-        supervisor: Arc<SupervisorApi>,
-        store: Arc<Store>,
-        capture: Arc<Capture>,
-        paths: Paths,
-        home: String,
-    ) -> Self {
+    /// An observer that runs its tasks in `runner`.
+    pub(crate) fn new(runner: Arc<Tasks>, store: Arc<Store>, paths: Paths, home: String) -> Self {
         Self {
-            supervisor,
+            runner,
             store,
-            capture,
             paths,
             home,
             health: Mutex::new(Health::Unknown),
@@ -217,10 +193,7 @@ impl Observer {
         self.set_finalize(Finalize::Running);
         let task = self.name(Kind::SystemFinalize);
         let kind = Kind::SystemFinalize.name();
-        match self
-            .run(&task, Kind::SystemFinalize, tasks::finalize())
-            .await
-        {
+        match self.run(&task, Operation::Finalize).await {
             Ok(()) => {
                 tracing::info!(
                     lmx_task = task,
@@ -258,7 +231,7 @@ impl Observer {
         let task = self.name(Kind::SystemHealth);
         let health = match self.mounts() {
             Err(reason) => Health::Unhealthy(reason),
-            Ok(()) => match self.run(&task, Kind::SystemHealth, tasks::health()).await {
+            Ok(()) => match self.run(&task, Operation::Health).await {
                 Ok(()) => Health::Healthy,
                 Err(reason) => Health::Unhealthy(reason),
             },
@@ -292,46 +265,19 @@ impl Observer {
         Ok(())
     }
 
-    /// Runs the task `name` of `kind` once and waits; a failure gives the last line it printed, or
+    /// A failed operation reports the last nonempty diagnostic or
     /// why it ended.
-    async fn run(
-        &self,
-        name: &str,
-        kind: Kind,
-        workload: ModelResult<TaskWorkload>,
-    ) -> Result<(), String> {
-        let mut lines = self.capture.listen(name);
-        let placement = match kind {
-            Kind::SystemHealth => Placement {
-                slot: HEALTH_SLOT,
-                admission: AdmissionPolicy::Queue,
-                timeout: HEALTH_TIMEOUT,
-            },
-            _ => Placement {
-                slot: SYSTEM_SLOT,
-                admission: AdmissionPolicy::DropIfRunning,
-                timeout: FINALIZE_TIMEOUT,
-            },
-        };
-        let started = match workload {
-            Ok(workload) => launch::start(&self.supervisor, name, workload, placement).await,
-            Err(error) => Err(error.to_string()),
-        };
-        let result = match started {
-            Ok(task) => launch::finished(&self.supervisor, &task).await,
-            Err(error) => {
-                self.capture.forget(name);
-                return Err(error);
-            }
-        };
-        self.capture.forget(name);
-        let mut last = None;
-        while let Ok(line) = lines.try_recv() {
-            if !line.text.trim().is_empty() {
-                last = Some(line.text);
-            }
-        }
-        result.map_err(|ended| last.unwrap_or(ended.message))
+    async fn run(&self, name: &str, operation: Operation) -> Result<(), String> {
+        let last = LastLine::default();
+        let task = launch::start(
+            &self.runner,
+            name,
+            operation,
+            Capture::Diagnostic(last.clone()),
+        )?;
+        launch::finished(&task)
+            .await
+            .map_err(|ended| last.take().unwrap_or(ended.message))
     }
 }
 
