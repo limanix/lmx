@@ -23,6 +23,8 @@ from the inside. Both are included in every LimaNix VM.
   commands provided by enabled modules with `lmx help`.
 - **Follow operations.** Find an active run with `lmx op`, watch it with
   `lmx op watch ID` and look up completed runs with `sudo lmx history`.
+- **Find listening ports.** Run `lmx net listeners` to see TCP and UDP sockets
+  and their processes. Add `--watch` to follow changes or `--json` for scripts.
 - **Diagnose problems.** Check guest health and network ports, and inspect
   daemon task logs.
 - **Manage system updates.** `lmxd` builds system generations for the next boot,

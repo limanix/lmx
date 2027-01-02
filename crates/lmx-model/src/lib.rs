@@ -10,7 +10,7 @@
 //! |-----------------|---------------------------------------------------|------------------|
 //! | [`Config`]      | NixOS, into [`CONFIG_PATH`]                       | `lmx` and `lmxd` |
 //! | [`Help`]        | NixOS, into [`HELP_PATH`]                         | `lmx help TOPIC` |
-//! | [`Envelope`]    | every `lmx … --json` answer                       | the LimaNix host |
+//! | [`Envelope`]    | `--json` responses and stream failures              | the LimaNix host |
 //! | [`Status`]      | `lmx status`                                      | every caller     |
 //! | [`Owner`]       | `lmxd`, through `lmx status`                      | every caller     |
 //! | [`Reserve`]     | `lmxd`, through `lmx store reserve`               | root             |
@@ -18,6 +18,7 @@
 //! | [`CancelApply`] | `lmxd`, through `lmx apply cancel`                | root             |
 //! | [`Doctor`]      | `lmx doctor`                                      | every caller     |
 //! | [`NetCheck`]    | `lmx net check`                                   | every caller     |
+//! | [`NetListeners`] | `lmx net listeners`, with [`ListenerEvent`]s       | every caller     |
 //! | [`Version`]     | `lmx version`                                     | every caller     |
 //!
 //! JSON field names are `snake_case`. The host contract is versioned by [`CONTRACT_VERSION`] and
@@ -32,6 +33,7 @@ mod check;
 mod config;
 mod contract;
 mod help;
+mod listeners;
 mod owner;
 mod run;
 mod status;
@@ -48,6 +50,7 @@ pub use config::{
 };
 pub use contract::{CONTRACT_VERSION, Envelope, ErrorBody, ErrorCode};
 pub use help::{Card, HELP_PATH, HELP_SCHEMA, Help, HelpError, Tip};
+pub use listeners::{ListenerEvent, ListenerProcess, NetListener, NetListeners};
 pub use owner::{
     CONVERGED, Condition, DEGRADED, DISK_LOW, FINALIZE_FAILED, OUT_OF_DATE, Operation, Owner,
     RESTART_REQUIRED,

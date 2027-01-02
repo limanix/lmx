@@ -22,7 +22,7 @@ const COMMAND_CHECKS: [(&str, &[CheckId]); 2] = [
 
 const OWNER_OPERATION: &str = "Root, with `sudo`, and a running `lmxd`";
 
-const PRIVILEGES: [(&str, &str); 12] = [
+const PRIVILEGES: [(&str, &str); 13] = [
     (
         "lmx status",
         "Nothing. With `sudo` it also reads the generation the Mac selected; `--wait` needs a \
@@ -40,6 +40,10 @@ const PRIVILEGES: [(&str, &str); 12] = [
     ),
     (
         "lmx net check",
+        "Nothing. With `sudo` it also sees the processes of other users",
+    ),
+    (
+        "lmx net listeners",
         "Nothing. With `sudo` it also sees the processes of other users",
     ),
     (

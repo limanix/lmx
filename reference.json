@@ -327,6 +327,36 @@
       ]
     },
     {
+      "name": "lmx net listeners",
+      "usage": "lmx net listeners [--watch] [--json]",
+      "about": "List TCP and UDP listeners and their visible processes",
+      "details": null,
+      "privileges": "Nothing. With `sudo` it also sees the processes of other users",
+      "args": [
+        {
+          "name": "--watch",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Show the initial snapshot, then check for changes every second. With --json, emit JSON Lines",
+          "details": null
+        },
+        {
+          "name": "--json",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Answer with the JSON host contract instead of text",
+          "details": null
+        }
+      ],
+      "checks": []
+    },
+    {
       "name": "lmx history",
       "usage": "sudo lmx history [KIND] [--limit N] [--json]",
       "about": "Show completed operations from the journal, newest first",

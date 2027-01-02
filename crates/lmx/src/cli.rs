@@ -204,12 +204,26 @@ pub(crate) struct CancelArgs {
     pub(crate) output: OutputArgs,
 }
 
-/// Network checks.
+/// Network discovery and diagnostics.
 #[derive(Debug, Subcommand)]
 pub(crate) enum NetCommand {
     /// Check why a port of this VM may be unreachable from the Mac: firewall, listener and process.
     #[command(override_usage = "lmx net check PORT [--udp] [--json]")]
     Check(NetCheckArgs),
+    /// List TCP and UDP listeners and their visible processes.
+    #[command(override_usage = "lmx net listeners [--watch] [--json]")]
+    Listeners(NetListenersArgs),
+}
+
+/// Arguments of `lmx net listeners`.
+#[derive(Debug, Args)]
+pub(crate) struct NetListenersArgs {
+    /// Show the initial snapshot, then check for changes every second. With --json, emit JSON Lines.
+    #[arg(long)]
+    pub(crate) watch: bool,
+    /// Output selection.
+    #[command(flatten)]
+    pub(crate) output: OutputArgs,
 }
 
 /// Arguments of `lmx net check`.

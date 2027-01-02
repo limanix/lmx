@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Commands for use inside the VM, after `lmx help TOPIC`.
-const INSIDE: [(&str, &str); 13] = [
+const INSIDE: [(&str, &str); 14] = [
     (
         "lmx info",
         "Show the kernel, disk, shared folders, failed units.",
@@ -35,6 +35,10 @@ const INSIDE: [(&str, &str); 13] = [
         "Show completed operations across boots.",
     ),
     ("lmx doctor", "Find what is wrong and what to do about it."),
+    (
+        "lmx net listeners",
+        "Show listening sockets. Use --watch for changes.",
+    ),
     (
         "lmx net check PORT",
         "Check why a port may be unreachable from the Mac.",
@@ -319,6 +323,7 @@ mod tests {
             "lmx info",
             "lmx status",
             "lmx doctor",
+            "lmx net listeners",
             "lmx net check PORT",
             "lmx welcome",
             "lmx dotfiles",
