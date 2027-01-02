@@ -9,11 +9,7 @@ use std::{
 
 use lmx_ipc::proto::owner_server::OwnerServer;
 use lmx_model::Config;
-use solti::{
-    core::{CoreError, SupervisorApi},
-    exec::subprocess::SubprocessRunner,
-    runner::RunnerRouter,
-};
+use solti::{process::Local, runner::Config as RunConfig};
 use tokio::{net::UnixListener, sync::Notify, task::JoinHandle};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{service::interceptor::InterceptedService, transport::Server};
@@ -21,13 +17,12 @@ use tonic::{service::interceptor::InterceptedService, transport::Server};
 use crate::{
     apply::Applier,
     auth::PeerIdentity,
-    capture::Capture,
-    journal::Journal,
+    launch::Tasks,
     observer::{self, Observer, ObserverSchedule},
     owner::OwnerService,
     paths::Paths,
     store::{self, GuardSchedule, Store, UsageSource},
-    tasks::{self, RegisterError, Setup},
+    tasks::Setup,
 };
 
 /// Longest wait for open connections, such as a client following a stream, when stopping.
@@ -36,8 +31,8 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// Longest wait for tasks to stop.
 const STOP_TASKS: Duration = Duration::from_secs(10);
 
-/// Longest wait for task processes to be cleaned up after the tasks stopped.
-const STOP_PROCESSES: Duration = Duration::from_secs(5);
+/// Store, system and health each admit one active process.
+const SLOTS: usize = 3;
 
 /// What `lmxd` needs besides its socket.
 pub struct Options {
@@ -73,12 +68,12 @@ pub enum Error {
     /// The configuration cannot work.
     #[error("invalid configuration: {0}")]
     Config(String),
-    /// The runners could not be registered.
-    #[error(transparent)]
-    Register(#[from] RegisterError),
-    /// The supervisor could not start or stop.
-    #[error("supervisor: {0}")]
-    Supervisor(#[from] CoreError),
+    /// The local process budget could not be initialized.
+    #[error("local process budget: {0}")]
+    Process(#[from] solti::process::Error),
+    /// The keyed runner could not be initialized.
+    #[error("task runner: {0}")]
+    Runner(#[from] solti::runner::Error),
     /// The socket could not be served.
     #[error("serving the socket failed: {0}")]
     Serve(#[from] tonic::transport::Error),
@@ -89,10 +84,10 @@ pub enum Error {
 
 /// A started daemon: tasks run, and the socket waits to be served.
 pub struct Daemon {
-    /// Supervisor of all tasks.
-    supervisor: Arc<SupervisorApi>,
-    /// Private runner of task processes; stopped after the supervisor.
-    subprocess: Arc<SubprocessRunner>,
+    /// Bounded, keyed executor for the guest operations.
+    runner: Arc<Tasks>,
+    /// Process owners, including any deferred cleanup.
+    local: Local,
     /// Store operations.
     store: Arc<Store>,
     /// The apply operation.
@@ -116,7 +111,7 @@ impl std::fmt::Debug for Daemon {
 }
 
 impl Daemon {
-    /// Starts the supervisor, the runners and, when scheduled, the store guard and the generation
+    /// Starts the runner and, when scheduled, the store guard and the generation
     /// observer.
     pub async fn start(options: Options) -> Result<Self, Error> {
         let Options {
@@ -128,26 +123,26 @@ impl Daemon {
         } = options;
         check(&config)?;
         let paths = Paths::new(root);
-        let capture = Arc::new(Capture::default());
+        let local = Local::new(SLOTS)?;
         let setup = Setup {
+            local: local.clone(),
             tools: config.tools.clone(),
             paths: paths.clone(),
             user: config.user.name.clone(),
             units: config.health.units.clone(),
         };
-        let mut router = RunnerRouter::new();
-        let subprocess = tasks::register(&mut router, setup, Arc::clone(&capture))?;
-        let supervisor = Arc::new(
-            SupervisorApi::builder(router)
-                .with_output_sink(Arc::new(Journal))
-                .start()
-                .await?,
-        );
-        let store = Arc::new(Store::new(Arc::clone(&supervisor), config.disk, usage));
+        let runner = Arc::new(Tasks::new(
+            setup,
+            RunConfig {
+                max_concurrent_attempts: SLOTS,
+                grace: STOP_TASKS,
+                ..RunConfig::default()
+            },
+        )?);
+        let store = Arc::new(Store::new(Arc::clone(&runner), config.disk, usage));
         let applier = Arc::new(Applier::new(
-            Arc::clone(&supervisor),
+            Arc::clone(&runner),
             Arc::clone(&store),
-            Arc::clone(&capture),
             paths.clone(),
             config.user.gid,
         ));
@@ -158,9 +153,8 @@ impl Daemon {
         }
         let observer = observing.map(|schedule| {
             let observer = Arc::new(Observer::new(
-                Arc::clone(&supervisor),
+                Arc::clone(&runner),
                 Arc::clone(&store),
-                capture,
                 paths.clone(),
                 config.user.home.clone(),
             ));
@@ -171,8 +165,8 @@ impl Daemon {
             observer
         });
         Ok(Self {
-            supervisor,
-            subprocess,
+            runner,
+            local,
             store,
             applier,
             observer,
@@ -196,7 +190,7 @@ impl Daemon {
             applier: Arc::clone(&self.applier),
             observer: self.observer.clone(),
             paths: self.paths.clone(),
-            supervisor: Arc::clone(&self.supervisor),
+            runner: Arc::clone(&self.runner),
             own_uid,
         });
 
@@ -218,24 +212,23 @@ impl Daemon {
         for task in &self.background {
             task.abort();
         }
-        self.applier.stopping();
-        let (drained, stopped) = tokio::join!(
+        // Close apply admission before cancelling builds so followers see OwnerUnavailable.
+        let ((), (), drained) = tokio::join!(
+            biased;
+            self.applier.shutdown(),
+            self.runner.shutdown(),
             async {
                 match served {
                     Some(served) => Some(served),
                     None => tokio::time::timeout(DRAIN, &mut server).await.ok(),
                 }
             },
-            self.supervisor.shutdown_with_timeout(STOP_TASKS),
         );
         if drained.is_none() {
             tracing::warn!("connections were still open after {DRAIN:?}; stopping anyway");
             server.abort();
         }
-        if let Err(error) = self.subprocess.shutdown(STOP_PROCESSES).await {
-            tracing::warn!(%error, "task processes were not cleaned up");
-        }
-        stopped?;
+        self.local.drain().await;
         match drained {
             Some(Ok(result)) => result.map_err(Error::Serve),
             Some(Err(stopped)) => Err(Error::Stopped(stopped.to_string())),

@@ -24,28 +24,15 @@ use lmx_model::{
     Condition, DISK_LOW, DiskPolicy, DiskUsage, ErrorBody, ErrorCode, Reserve, Shortage,
 };
 use serde_json::{Map, Value};
-use solti::{
-    core::SupervisorApi,
-    model::{AdmissionPolicy, TaskId, TaskWorkload},
-};
-use tokio::sync::Mutex;
 
 use crate::{
-    launch::{self, Placement},
-    tasks::{self, Kind, Priority},
+    capture::Capture,
+    launch::{self, Job, Tasks},
+    tasks::{Operation, Priority},
 };
 
 /// Reads the usage of the store file system, or says why it cannot.
 pub type UsageSource = Arc<dyn Fn() -> Result<DiskUsage, String> + Send + Sync>;
-
-/// Slot of the store tasks; tasks in it run one at a time, in order.
-const SLOT: &str = "store";
-
-/// Longest a collection may run; Nix's garbage collection is safe to interrupt.
-const COLLECT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
-
-/// Longest the roots report may run.
-const ROOTS_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// When the store guard checks the disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,31 +58,24 @@ impl GuardSchedule {
 
 /// Store operations of one daemon.
 pub(crate) struct Store {
-    /// Supervisor that runs the store tasks.
-    supervisor: Arc<SupervisorApi>,
+    /// Runner that runs the store tasks.
+    runner: Arc<Tasks>,
     /// Thresholds from the platform configuration.
     policy: DiskPolicy,
     /// Reads the store disk.
     usage: UsageSource,
     /// Number of the last task created, for unique task names.
     created: AtomicU64,
-    /// Name of the latest collection; held while one is found or started.
-    collection: Mutex<Option<TaskId>>,
 }
 
 impl Store {
-    /// Store operations that run their tasks in `supervisor`.
-    pub(crate) fn new(
-        supervisor: Arc<SupervisorApi>,
-        policy: DiskPolicy,
-        usage: UsageSource,
-    ) -> Self {
+    /// Store operations that run their tasks in `runner`.
+    pub(crate) fn new(runner: Arc<Tasks>, policy: DiskPolicy, usage: UsageSource) -> Self {
         Self {
-            supervisor,
+            runner,
             policy,
             usage,
             created: AtomicU64::new(0),
-            collection: Mutex::new(None),
         }
     }
 
@@ -125,7 +105,7 @@ impl Store {
         let freed_bytes = after.free_bytes.saturating_sub(before.free_bytes);
         let minimum = self.policy.minimum_percent;
         if after.below(minimum) {
-            self.report_roots().await;
+            self.report_roots();
             let shortage = Shortage {
                 before,
                 after,
@@ -174,7 +154,7 @@ impl Store {
             return;
         }
         match (self.usage)() {
-            Ok(usage) if usage.below(self.policy.minimum_percent) => self.report_roots().await,
+            Ok(usage) if usage.below(self.policy.minimum_percent) => self.report_roots(),
             Ok(_) => {}
             Err(error) => tracing::error!(%error, "Store file-system usage cannot be read."),
         }
@@ -202,67 +182,26 @@ impl Store {
 
     /// Waits for the active collection, or starts one at `priority` and waits for it.
     pub(crate) async fn collect(&self, priority: Priority) -> Result<(), String> {
-        let name = {
-            let mut collection = self.collection.lock().await;
-            match collection.as_ref().filter(|name| self.active(name)) {
-                Some(name) => name.clone(),
-                None => {
-                    let workload = tasks::collect(priority).map_err(|error| error.to_string())?;
-                    let name = self
-                        .start(Kind::StoreCollect, workload, COLLECT_TIMEOUT)
-                        .await?;
-                    *collection = Some(name.clone());
-                    name
-                }
-            }
-        };
-        self.finished(&name).await
+        let task = self.start(Operation::Collect(priority))?;
+        launch::finished(&task).await.map_err(|ended| ended.message)
     }
 
     /// Starts the roots report; its output goes to the journal, nobody waits for it.
-    async fn report_roots(&self) {
+    fn report_roots(&self) {
         tracing::warn!(
             "Less than {}% of the guest disk is still free. Other garbage-collector roots:",
             self.policy.minimum_percent
         );
-        let started = match tasks::roots() {
-            Ok(workload) => self.start(Kind::StoreRoots, workload, ROOTS_TIMEOUT).await,
-            Err(error) => Err(error.to_string()),
-        };
-        if let Err(error) = started {
-            tracing::error!(%error, "Garbage-collector roots cannot be listed.");
+        if let Err(error) = self.start(Operation::Roots) {
+            tracing::error!(%error,"Garbage-collector roots cannot be listed.");
         }
     }
 
-    /// Creates a task of `kind` in the store slot.
-    async fn start(
-        &self,
-        kind: Kind,
-        workload: TaskWorkload,
-        timeout: Duration,
-    ) -> Result<TaskId, String> {
+    /// Submit one operation to the store slot.
+    fn start(&self, operation: Operation) -> Result<Job, String> {
         let number = self.created.fetch_add(1, Ordering::Relaxed) + 1;
-        let name = format!("{}-{number}", kind.task_prefix());
-        let placement = Placement {
-            slot: SLOT,
-            admission: AdmissionPolicy::Queue,
-            timeout,
-        };
-        launch::start(&self.supervisor, &name, workload, placement).await
-    }
-
-    /// Whether the task `name` will still run.
-    fn active(&self, name: &TaskId) -> bool {
-        self.supervisor
-            .get_task(name)
-            .is_some_and(|task| launch::runs(task.status()))
-    }
-
-    /// Waits until the task `name` ends; an outcome other than success is an error.
-    async fn finished(&self, name: &TaskId) -> Result<(), String> {
-        launch::finished(&self.supervisor, name)
-            .await
-            .map_err(|ended| ended.message)
+        let name = format!("{}-{number}", operation.kind().task_prefix());
+        launch::start(&self.runner, &name, operation, Capture::None)
     }
 }
 

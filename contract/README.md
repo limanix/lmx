@@ -98,7 +98,16 @@ outcome. Success returns `state: restart_required`.
 | `phase` | `phase`: `reserve`, `build`, `environment` |
 | `output` | `stream`: `stdout` or `stderr`; `line`; optional `truncated: true` |
 | `warning` | `code`, `message`; the operation continues |
-| `lagged` | `skipped`: number of missed events |
+| `lagged` | `skipped`: number of missed events or omitted lines |
+
+For lines up to 64 KiB (excluding the newline), `lmxd` checks the entire line
+for disk space errors. It forwards the first 4096 bytes on the original stream
+and sets `truncated` if it cut the line short.
+
+Longer lines are discarded entirely, including any disk space errors they
+contain. When the build returns an exit status, `lmxd` reports the number of
+discarded lines in a `lagged` event. A follower can also receive `lagged` when
+it falls behind.
 
 ## Store reserve
 

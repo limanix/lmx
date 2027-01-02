@@ -53,9 +53,9 @@ pub enum ApplyEvent {
         /// Explanation for people.
         message: String,
     },
-    /// The follower fell behind and missed events.
+    /// The follower missed events or the build emitted lines over the read limit.
     Lagged {
-        /// Number of missed events.
+        /// Number of missed events or omitted lines.
         skipped: u64,
     },
 }

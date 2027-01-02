@@ -533,6 +533,43 @@ fn a_failed_build_reports_its_exit_status() {
 }
 
 #[test]
+fn a_build_distinguishes_truncated_lines_from_omitted_lines() {
+    let guest = Guest::new(usage(50), usage(50));
+    guest.mount("g2", "g1", "g1", 1);
+    executable(
+        &guest.path("bin/nixos-rebuild"),
+        r#"#!/bin/sh
+printf 'No space left on device %17000s\n' x
+printf '%65537s\n' x
+printf 'done\n' >&2
+exit 17
+"#,
+    );
+    let output = guest
+        .lmx(&["apply", "-g", "g2", "--follow", "--json"])
+        .output()
+        .expect("run lmx");
+
+    assert_eq!(output.status.code(), Some(1));
+    let lines = json_lines(&output);
+    let (envelope, events) = lines.split_last().expect("an answer");
+    assert!(events.contains(&json!({
+        "event": "output",
+        "stream": "stdout",
+        "line": format!("{:<4096}", "No space left on device"),
+        "truncated": true
+    })));
+    assert!(events.contains(&json!({"event": "output", "stream": "stderr", "line": "done"})));
+    assert!(events.contains(&json!({"event": "lagged", "skipped": 1})));
+    assert_eq!(events.iter().filter(|e| e["event"] == "output").count(), 2);
+    assert_eq!(envelope["error"]["code"], "apply.build_failed");
+    assert_eq!(
+        envelope["error"]["details"],
+        json!({"exit_code": 17, "disk": usage(50)})
+    );
+}
+
+#[test]
 fn a_cancel_stops_the_build_and_its_followers() {
     let guest = Guest::new(usage(50), usage(50));
     guest.mount("g2", "g1", "g1", 1);
@@ -542,6 +579,31 @@ fn a_cancel_stops_the_build_and_its_followers() {
         .spawn()
         .expect("run lmx");
     guest.wait_for_call("nixos-rebuild");
+
+    let joined = guest
+        .lmx(&["apply", "-g", "g2", "--json"])
+        .output()
+        .expect("join apply");
+    assert_eq!(answer(&joined)["data"]["state"], "running");
+    let status = guest
+        .lmx(&["status", "--json"])
+        .output()
+        .expect("query active build");
+    let owner = &answer(&status)["data"]["owner"];
+    let operations = owner["operations"].as_array().expect("active operations");
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0]["task"], "system-apply-1");
+    assert_eq!(operations[0]["kind"], "SystemApply");
+    assert_eq!(operations[0]["phase"], "running");
+    assert!(operations[0]["created_at"].as_u64().unwrap() > 0);
+    assert_eq!(
+        guest
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("nixos-rebuild"))
+            .count(),
+        1
+    );
 
     let cancel = guest
         .lmx(&["apply", "cancel", "-g", "g2", "--json"])

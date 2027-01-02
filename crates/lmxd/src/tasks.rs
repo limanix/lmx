@@ -1,38 +1,22 @@
-//! Workload kinds of `lmxd` and the runner that executes them.
-//!
-//! Every operation of `lmxd` is a Solti task whose kind lives under [`API_VERSION`]. Each kind runs
-//! one program. The runner turns such a task into an `exec.solti.io/v1` subprocess task and builds
-//! it with a private subprocess runner, which clears the environment, owns the process group and
-//! captures the output. The private runner is not registered with the supervisor, so no task can
-//! name an arbitrary program.
-
-use std::{fs, sync::Arc};
-
-use lmx_model::Tools;
-use serde_json::{Value, json};
-use solti::{
-    exec::{
-        ExecError,
-        subprocess::{
-            SubprocessMode, SubprocessRunner, SubprocessSpec, register_subprocess_runner,
-        },
-    },
-    model::{Flag, ModelResult, Task, TaskEnv, TaskWorkload, Workload, WorkloadDecl},
-    runner::{
-        BuildCancellation, BuildContext, BuildScope, RouterError, RunId, Runner, RunnerCatalog,
-        RunnerError, RunnerRouter, async_trait,
-    },
-    taskvisor::TaskRef,
-};
+//! Host-owned operations of `lmxd`. The socket accepts generation IDs, never
+//! executable paths, environment overrides or command lines. Each invocation
+//! runs one configured command inside its existing Solti workload context.
 
 use crate::{
-    capture::{Capture, Tee},
+    capture::Capture,
     environment,
-    paths::Paths,
+    journal::Journal,
+    paths::{self, Paths},
 };
+use lmx_model::Tools;
+use solti::{
+    Context, Workload,
+    process::{self, Command, Local},
+};
+use std::{fs, time::Duration};
 
-/// API version of the workload kinds of `lmxd`.
-pub(crate) const API_VERSION: &str = "lmx.limanix.dev/v1";
+/// Discard larger build lines whole. Apply followers receive a bounded prefix.
+const BUILD_LINE_LIMIT: usize = 64 * 1024;
 
 /// `PATH` of the system tasks: the tools of the running system, as the host's login shell had them.
 const SYSTEM_PATH: &str = "/run/current-system/sw/bin";
@@ -90,7 +74,7 @@ impl Kind {
         Self::SystemFinalize,
     ];
 
-    /// Kind name under [`API_VERSION`].
+    /// Kind name in owner status and journal records.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::StoreCollect => "StoreCollect",
@@ -110,11 +94,6 @@ impl Kind {
             Self::SystemHealth => "system-health",
             Self::SystemFinalize => "system-finalize",
         }
-    }
-
-    /// Kind with the name `name`.
-    fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
     /// Kind of the task named `task`, such as `system-apply-3`.
@@ -138,49 +117,65 @@ pub(crate) enum Priority {
     Idle,
 }
 
-impl Priority {
-    /// Spec value of the priority.
-    const fn as_str(self) -> &'static str {
+/// Closed set of operations accepted by the guest owner.
+#[derive(Debug)]
+pub(crate) enum Operation {
+    /// Garbage collection at the priority of the first caller.
+    Collect(Priority),
+    /// Report the remaining garbage collector roots.
+    Roots,
+    /// Build the candidate identified by its validated generation marker.
+    Apply(String),
+    /// Check platform units and login.
+    Health,
+    /// Prune obsolete generations and refresh the boot menu.
+    Finalize,
+}
+
+impl Operation {
+    /// Public name and journal identity.
+    pub(crate) fn kind(&self) -> Kind {
         match self {
-            Self::Normal => "normal",
-            Self::Idle => "idle",
+            Self::Collect(_) => Kind::StoreCollect,
+            Self::Roots => Kind::StoreRoots,
+            Self::Apply(_) => Kind::SystemApply,
+            Self::Health => Kind::SystemHealth,
+            Self::Finalize => Kind::SystemFinalize,
         }
     }
 }
 
-/// Workload of a `StoreCollect` task.
-pub(crate) fn collect(priority: Priority) -> ModelResult<TaskWorkload> {
-    extension(Kind::StoreCollect, json!({"priority": priority.as_str()}))
+/// One admitted job. The slot key may be shared across differently named jobs.
+pub(crate) struct Input {
+    /// Stable name used by log readers.
+    pub(crate) name: String,
+    /// Typed parameters selected by the owner.
+    pub(crate) operation: Operation,
+    /// Process deadline. System builds run until completion or cancellation.
+    pub(crate) timeout: Option<Duration>,
+    /// Per-invocation observers, detached from any client session.
+    pub(crate) capture: Capture,
 }
 
-/// Workload of a `StoreRoots` task.
-pub(crate) fn roots() -> ModelResult<TaskWorkload> {
-    extension(Kind::StoreRoots, json!({}))
-}
-
-/// Workload of a `SystemApply` task for `generation`.
-pub(crate) fn apply(generation: &str) -> ModelResult<TaskWorkload> {
-    extension(Kind::SystemApply, json!({"generation": generation}))
-}
-
-/// Workload of a `SystemHealth` task.
-pub(crate) fn health() -> ModelResult<TaskWorkload> {
-    extension(Kind::SystemHealth, json!({}))
-}
-
-/// Workload of a `SystemFinalize` task.
-pub(crate) fn finalize() -> ModelResult<TaskWorkload> {
-    extension(Kind::SystemFinalize, json!({}))
-}
-
-/// Workload of `kind` with `spec`.
-fn extension(kind: Kind, spec: Value) -> ModelResult<TaskWorkload> {
-    Workload::new(API_VERSION, kind.name(), spec).map(TaskWorkload::Routed)
+/// Failure before or during a guest operation.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    /// The host mount did not answer.
+    #[error("generation inputs unavailable")]
+    Unavailable,
+    /// Candidate inputs have changed since admission.
+    #[error("SystemApply generation {0:?} does not match its input marker")]
+    Generation(String),
+    /// Managed local process failure.
+    #[error(transparent)]
+    Process(#[from] process::Error),
 }
 
 /// What the runner needs to turn a task into a process.
 #[derive(Clone, Debug)]
 pub(crate) struct Setup {
+    /// Shared budget including any deferred process cleanup.
+    pub(crate) local: Local,
     /// Absolute paths of the programs the kinds run.
     pub(crate) tools: Tools,
     /// Guest locations.
@@ -191,241 +186,121 @@ pub(crate) struct Setup {
     pub(crate) units: Vec<String>,
 }
 
-/// A program to run, with its arguments and environment.
-#[derive(Debug, PartialEq, Eq)]
-struct Process {
-    /// Absolute path of the program.
-    program: String,
-    /// Its arguments.
-    args: Vec<String>,
-    /// Its environment; the subprocess runner clears everything else.
-    env: Vec<(String, String)>,
-}
+impl Workload<Input> for Setup {
+    type Output = ();
+    type Error = Error;
 
-impl Process {
-    /// `program` with `args` and an empty environment.
-    fn new(program: impl Into<String>, args: Vec<String>) -> Self {
-        Self {
-            program: program.into(),
-            args,
-            env: Vec::new(),
+    async fn run(&self, ctx: Context, input: Input) -> Result<(), Error> {
+        let Input {
+            name,
+            operation,
+            timeout,
+            capture,
+        } = input;
+        let journal = Journal::new(name, operation.kind());
+        let ctx = ctx.with_output(capture.output().tee(journal.clone()));
+        let mut command = if matches!(operation, Operation::Apply(_)) {
+            // Re-check the marker after queueing, off the async worker.
+            let setup = self.clone();
+            ctx.run_until_cancelled(paths::blocking(move || process(&operation, &setup)))
+                .await
+                .ok_or(process::Error::Cancelled)?
+                .ok_or(Error::Unavailable)??
+        } else {
+            process(&operation, self)?
+        };
+        if let Some(timeout) = timeout {
+            command = command.timeout(timeout);
         }
+        // The sinks consume lines as they arrive. Avoid retaining a second copy.
+        let result = process::run_with(&ctx, &self.local, &command.capture_limit(0)).await;
+        if let Ok(out) = &result
+            && out.oversized_lines > 0
+        {
+            if let Capture::Build(run) = &capture {
+                run.skipped(out.oversized_lines);
+            }
+            ctx.emit(format!(
+                "{} oversized output lines omitted",
+                out.oversized_lines
+            ));
+        }
+        journal.finished(result.as_ref().ok().and_then(|out| out.status.code()));
+        Ok(result?.check()?)
     }
 }
 
-/// The process that runs a task of `kind` with `spec`.
-fn process(kind: Kind, spec: &Value, setup: &Setup) -> Result<Process, RunnerError> {
+/// Resolve one host-approved operation. All untrusted values are separate
+/// literal arguments. The process backend starts from an empty environment.
+fn process(operation: &Operation, setup: &Setup) -> Result<Command, Error> {
     let tools = &setup.tools;
-    Ok(match kind {
-        Kind::StoreCollect => {
-            let collect = [tools.nix_store.clone(), "--gc".into(), "--quiet".into()];
-            if spec.get("priority").and_then(Value::as_str) == Some(Priority::Idle.as_str()) {
-                let mut args = vec!["-n".into(), "19".into(), tools.ionice.clone()];
-                args.extend(["-c".into(), "3".into()]);
-                args.extend(collect);
-                Process::new(tools.nice.clone(), args)
-            } else {
-                let [program, args @ ..] = collect;
-                Process::new(program, args.to_vec())
-            }
+    Ok(match operation {
+        Operation::Collect(priority) => {
+            let command = match priority {
+                Priority::Normal => Command::new(&tools.nix_store),
+                Priority::Idle => Command::new(&tools.nice).args([
+                    "-n",
+                    "19",
+                    &tools.ionice,
+                    "-c",
+                    "3",
+                    &tools.nix_store,
+                ]),
+            };
+            command.args(["--gc", "--quiet"])
         }
-        Kind::StoreRoots => Process::new(
-            "/bin/sh",
-            vec![
-                "-c".into(),
-                ROOTS_SCRIPT.into(),
-                "sh".into(),
-                tools.nix_store.clone(),
-                tools.grep.clone(),
-            ],
-        ),
-        Kind::SystemApply => {
-            let inputs = apply_inputs(spec, setup)?;
-            let mut process = Process::new(
-                tools.nixos_rebuild.clone(),
-                vec![
-                    "boot".into(),
-                    "--flake".into(),
-                    format!("path:{}#runtime", inputs.join("flake").display()),
-                    "--no-write-lock-file".into(),
-                    "--no-update-lock-file".into(),
-                ],
-            );
-            process.env.push(("PATH".into(), SYSTEM_PATH.into()));
+        Operation::Roots => {
+            Command::new("/bin/sh").args(["-c", ROOTS_SCRIPT, "sh", &tools.nix_store, &tools.grep])
+        }
+        Operation::Apply(generation) => {
+            let inputs = setup
+                .paths
+                .candidate(generation)
+                .map_err(|_| Error::Generation(generation.clone()))?;
+            let mut command = Command::new(&tools.nixos_rebuild)
+                .args(["boot", "--flake"])
+                .arg(format!("path:{}#runtime", inputs.join("flake").display()))
+                .args(["--no-write-lock-file", "--no-update-lock-file"])
+                .env("PATH", SYSTEM_PATH)
+                .line_limit(BUILD_LINE_LIMIT);
             if let Ok(text) = fs::read_to_string(inputs.join("environment")) {
-                process.env.extend(
+                command = command.envs(
                     environment::variables(&text)
                         .into_iter()
                         .filter(|(name, _)| name != "PATH"),
                 );
             }
-            process
+            command
         }
-        Kind::SystemHealth => {
-            let mut args = vec![
-                "-c".into(),
-                HEALTH_SCRIPT.into(),
-                "sh".into(),
-                tools.systemctl.clone(),
-                tools.sudo.clone(),
-                tools.bash.clone(),
-                setup.user.clone(),
-            ];
-            args.extend(setup.units.iter().cloned());
-            system(Process::new("/bin/sh", args))
-        }
-        Kind::SystemFinalize => system(Process::new(
-            "/bin/sh",
-            vec![
-                "-c".into(),
-                FINALIZE_SCRIPT.into(),
-                "sh".into(),
-                tools.nix_env.clone(),
-                setup.paths.system_profile().display().to_string(),
-                tools.systemd_run.clone(),
-            ],
-        )),
+        Operation::Health => Command::new("/bin/sh")
+            .args([
+                "-c",
+                HEALTH_SCRIPT,
+                "sh",
+                &tools.systemctl,
+                &tools.sudo,
+                &tools.bash,
+                &setup.user,
+            ])
+            .args(&setup.units)
+            .env("PATH", SYSTEM_PATH),
+        Operation::Finalize => Command::new("/bin/sh")
+            .args(["-c", FINALIZE_SCRIPT, "sh", &tools.nix_env])
+            .arg(setup.paths.system_profile())
+            .arg(&tools.systemd_run)
+            .env("PATH", SYSTEM_PATH),
     })
-}
-
-/// Resolves a `SystemApply` task's generation without accepting caller-supplied paths.
-fn apply_inputs(spec: &Value, setup: &Setup) -> Result<std::path::PathBuf, RunnerError> {
-    let generation = spec
-        .get("generation")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    setup.paths.candidate(generation).map_err(|_| {
-        RunnerError::InvalidSpec(format!(
-            "SystemApply generation {generation:?} does not match its input marker"
-        ))
-    })
-}
-
-/// `process` with the system tools in its `PATH`, which `switch-to-configuration` and the account's
-/// login need.
-fn system(mut process: Process) -> Process {
-    process.env.push(("PATH".into(), SYSTEM_PATH.into()));
-    process
-}
-
-/// Runner of the `lmxd` kinds.
-struct LmxRunner {
-    /// Catalog of the private subprocess runner.
-    catalog: RunnerCatalog,
-    /// What turns a task into a process.
-    setup: Setup,
-    /// Listeners of task output.
-    capture: Arc<Capture>,
-}
-
-#[async_trait]
-impl Runner for LmxRunner {
-    fn name(&self) -> &str {
-        "lmx"
-    }
-
-    fn workload_types(&self) -> Vec<WorkloadDecl> {
-        Kind::ALL
-            .into_iter()
-            .map(|kind| WorkloadDecl::object(API_VERSION, kind.name()))
-            .collect()
-    }
-
-    async fn build_task(
-        &self,
-        task: &Task,
-        _run_id: &RunId,
-        ctx: &BuildContext,
-        cancellation: &BuildCancellation,
-        scope: &mut BuildScope,
-    ) -> Result<TaskRef, RunnerError> {
-        let TaskWorkload::Routed(workload) = task.spec().workload() else {
-            return Err(RunnerError::InvalidSpec("not an lmxd workload".into()));
-        };
-        let kind = Kind::from_name(workload.kind())
-            .ok_or_else(|| RunnerError::InvalidSpec(format!("unknown kind {}", workload.kind())))?;
-        let Process { program, args, env } = process(kind, workload.body(), &self.setup)?;
-        let mut task_env = TaskEnv::new();
-        for (name, value) in env {
-            task_env.push(name, value);
-        }
-        let subprocess = TaskWorkload::from_body(&SubprocessSpec::new(
-            SubprocessMode::Command {
-                command: program,
-                args,
-            },
-            task_env,
-            None,
-            Flag::enabled(),
-        ))
-        .map_err(|error| RunnerError::InvalidSpec(error.to_string()))?;
-        let derived = Task::from_parts(
-            task.type_meta().clone(),
-            task.metadata().clone(),
-            task.spec()
-                .derive_with_workload(subprocess)
-                .without_runner_selector(),
-            task.status().clone(),
-        )
-        .map_err(|error| RunnerError::InvalidSpec(error.to_string()))?;
-        let tee = Arc::new(Tee {
-            inner: Arc::clone(ctx.output_publisher()),
-            capture: Arc::clone(&self.capture),
-        });
-        let built = self
-            .catalog
-            .build_scoped_with_cancellation(
-                &derived,
-                &ctx.clone().with_output_publisher(tee),
-                cancellation,
-                scope,
-            )
-            .await
-            .map_err(|source| RunnerError::NestedBuild {
-                context: format!("{} task {}", kind.name(), task.name()),
-                source: Box::new(source),
-            })?;
-        Ok(built.into_task())
-    }
-}
-
-/// Failure to register the runners.
-#[derive(Debug, thiserror::Error)]
-pub enum RegisterError {
-    /// The subprocess runner could not be created.
-    #[error("cannot create the subprocess runner: {0}")]
-    Subprocess(#[from] ExecError),
-    /// A runner was rejected by its router.
-    #[error("cannot register a runner: {0}")]
-    Router(#[from] RouterError),
-}
-
-/// Registers the runner of the `lmxd` kinds in `router`.
-///
-/// Returns the private subprocess runner, which must be shut down after the supervisor.
-pub(crate) fn register(
-    router: &mut RunnerRouter,
-    setup: Setup,
-    capture: Arc<Capture>,
-) -> Result<Arc<SubprocessRunner>, RegisterError> {
-    let mut private = RunnerRouter::new();
-    let subprocess = register_subprocess_runner(&mut private, "lmx-exec")?;
-    router.register(Arc::new(LmxRunner {
-        catalog: private.catalog(),
-        setup,
-        capture,
-    }))?;
-    Ok(subprocess)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
+    use std::{os::unix::fs::PermissionsExt, path::Path, process::Command as StdCommand};
 
     use super::*;
 
     fn setup(root: &Path) -> Setup {
         Setup {
+            local: Local::new(3).unwrap(),
             tools: Tools {
                 ip: "/bin/ip".into(),
                 systemctl: "/bin/systemctl".into(),
@@ -449,26 +324,21 @@ mod tests {
     #[test]
     fn collects_at_normal_priority() {
         let process = process(
-            Kind::StoreCollect,
-            &json!({"priority": "normal"}),
+            &Operation::Collect(Priority::Normal),
             &setup(Path::new("/")),
         )
         .expect("valid process");
-        assert_eq!(process.program, "/nix/bin/nix-store");
-        assert_eq!(process.args, ["--gc", "--quiet"]);
+        assert_eq!(process.program(), Path::new("/nix/bin/nix-store"));
+        assert_eq!(process.arguments(), ["--gc", "--quiet"]);
     }
 
     #[test]
     fn collects_for_the_guard_at_idle_priority() {
-        let process = process(
-            Kind::StoreCollect,
-            &json!({"priority": "idle"}),
-            &setup(Path::new("/")),
-        )
-        .expect("valid process");
-        assert_eq!(process.program, "/bin/nice");
+        let process = process(&Operation::Collect(Priority::Idle), &setup(Path::new("/")))
+            .expect("valid process");
+        assert_eq!(process.program(), Path::new("/bin/nice"));
         assert_eq!(
-            process.args,
+            process.arguments(),
             [
                 "-n",
                 "19",
@@ -484,14 +354,28 @@ mod tests {
 
     #[test]
     fn lists_roots_through_the_configured_tools() {
-        let process =
-            process(Kind::StoreRoots, &json!({}), &setup(Path::new("/"))).expect("valid process");
-        assert_eq!(process.program, "/bin/sh");
+        let process = process(&Operation::Roots, &setup(Path::new("/"))).expect("valid process");
+        assert_eq!(process.program(), Path::new("/bin/sh"));
+        assert_eq!(process.arguments()[..2], ["-c", ROOTS_SCRIPT]);
         assert_eq!(
-            process.args[..2],
-            ["-c".to_owned(), ROOTS_SCRIPT.to_owned()]
+            process.arguments()[2..],
+            ["sh", "/nix/bin/nix-store", "/bin/grep"]
         );
-        assert_eq!(process.args[2..], ["sh", "/nix/bin/nix-store", "/bin/grep"]);
+    }
+
+    #[test]
+    fn rejects_generation_traversal_and_a_replaced_marker_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let setup = setup(root.path());
+        let inputs = setup.paths.generation("g1").unwrap();
+        fs::create_dir_all(inputs.join("flake")).unwrap();
+        fs::write(inputs.join("flake/runtime.json"), r#"{"generation":"g2"}"#).unwrap();
+        for generation in ["g1", "../g1", "/g1"] {
+            assert!(matches!(
+                process(&Operation::Apply(generation.into()), &setup),
+                Err(Error::Generation(_))
+            ));
+        }
     }
 
     #[test]
@@ -508,15 +392,14 @@ mod tests {
         )
         .expect("write the environment");
 
-        let process = process(Kind::SystemApply, &json!({"generation": "g1"}), &setup)
-            .expect("valid process");
-        assert_eq!(process.program, "/bin/nixos-rebuild");
+        let process = process(&Operation::Apply("g1".into()), &setup).expect("valid process");
+        assert_eq!(process.program(), Path::new("/bin/nixos-rebuild"));
         let flake = format!(
             "path:{}/mnt/limanix/g1/flake#runtime",
             root.path().display()
         );
         assert_eq!(
-            process.args,
+            process.arguments(),
             [
                 "boot",
                 "--flake",
@@ -525,22 +408,29 @@ mod tests {
                 "--no-update-lock-file"
             ]
         );
+        assert_eq!(process.environment().len(), 2);
         assert_eq!(
-            process.env,
-            [
-                ("PATH".to_owned(), SYSTEM_PATH.to_owned()),
-                ("HTTP_PROXY".to_owned(), "http://proxy:3128".to_owned()),
-            ]
+            process
+                .environment()
+                .get(std::ffi::OsStr::new("PATH"))
+                .unwrap(),
+            SYSTEM_PATH
+        );
+        assert_eq!(
+            process
+                .environment()
+                .get(std::ffi::OsStr::new("HTTP_PROXY"))
+                .unwrap(),
+            "http://proxy:3128"
         );
     }
 
     #[test]
     fn checks_health_with_the_units_and_the_account() {
-        let process =
-            process(Kind::SystemHealth, &json!({}), &setup(Path::new("/"))).expect("valid process");
-        assert_eq!(process.program, "/bin/sh");
+        let process = process(&Operation::Health, &setup(Path::new("/"))).expect("valid process");
+        assert_eq!(process.program(), Path::new("/bin/sh"));
         assert_eq!(
-            process.args[2..],
+            process.arguments()[2..],
             [
                 "sh",
                 "/bin/systemctl",
@@ -555,11 +445,10 @@ mod tests {
 
     #[test]
     fn finalizes_the_system_profile() {
-        let process = process(Kind::SystemFinalize, &json!({}), &setup(Path::new("/")))
-            .expect("valid process");
-        assert_eq!(process.args[1], FINALIZE_SCRIPT);
+        let process = process(&Operation::Finalize, &setup(Path::new("/"))).expect("valid process");
+        assert_eq!(process.arguments()[1], FINALIZE_SCRIPT);
         assert_eq!(
-            process.args[2..],
+            process.arguments()[2..],
             [
                 "sh",
                 "/bin/nix-env",
@@ -567,7 +456,13 @@ mod tests {
                 "/bin/systemd-run"
             ]
         );
-        assert_eq!(process.env, [("PATH".to_owned(), SYSTEM_PATH.to_owned())]);
+        assert_eq!(
+            process
+                .environment()
+                .get(std::ffi::OsStr::new("PATH"))
+                .unwrap(),
+            SYSTEM_PATH
+        );
     }
 
     #[test]
@@ -596,7 +491,7 @@ printf '%s\n' \
             .find(|path| path.is_file())
             .expect("grep is in PATH");
 
-        let output = Command::new("/bin/sh")
+        let output = StdCommand::new("/bin/sh")
             .args(["-c", ROOTS_SCRIPT, "sh"])
             .arg(&nix_store)
             .arg(grep)
@@ -611,16 +506,14 @@ printf '%s\n' \
     }
 
     #[test]
-    fn names_every_kind_under_the_lmx_api_version() {
+    fn maps_task_names_to_the_public_kinds() {
         for kind in Kind::ALL {
-            assert_eq!(Kind::from_name(kind.name()), Some(kind));
+            assert_eq!(
+                Kind::ALL.iter().filter(|k| k.name() == kind.name()).count(),
+                1
+            );
             let task = format!("{}-12", kind.task_prefix());
             assert_eq!(Kind::of_task(&task), Some(kind));
-            assert!(
-                WorkloadDecl::object(API_VERSION, kind.name())
-                    .workload_type()
-                    .is_ok()
-            );
         }
         assert_eq!(Kind::of_task("system-apply"), None);
         assert_eq!(Kind::of_task("system-apply-x"), None);
