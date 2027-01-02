@@ -16,6 +16,18 @@ pub enum ApplyPhase {
     Build,
 }
 
+impl ApplyPhase {
+    /// Name in the host contract.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Reserve => "reserve",
+            Self::Build => "build",
+        }
+    }
+}
+
 /// Stream of a line the build printed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

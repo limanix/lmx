@@ -1,0 +1,4 @@
+{"event":"snapshot","operation":{"run_id":"0123456789abcdef00000001","task":"system-apply-1","kind":"SystemApply","generation":"0123456789ab","state":"running","step":"build","started_at":1791364323000,"duration_ms":1234}}
+{"event":"output","stream":"stderr","line":"building the system configuration..."}
+{"event":"lagged","skipped":2}
+{"contract":1,"ok":true,"data":{"run_id":"0123456789abcdef00000001","task":"system-apply-1","kind":"SystemApply","generation":"0123456789ab","state":"failed","step":"build","started_at":1791364323000,"duration_ms":8530,"error_code":"apply.build_failed","exit_code":1}}

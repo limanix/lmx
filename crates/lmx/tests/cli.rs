@@ -1029,6 +1029,96 @@ fn logs_show_the_latest_run_of_a_kind() {
 }
 
 #[test]
+fn history_reads_only_summaries_and_logs_select_the_same_run_across_boots() {
+    let guest = Guest::new();
+    let id = "0123456789abcdef00000001";
+    let failed = json!({
+        "run_id": id, "kind": "SystemApply", "task": "system-apply-1",
+        "state": "failed", "generation": "g2", "step": "build", "started_at": 1791364323000u64,
+        "duration_ms": 8530, "error_code": "apply.build_failed", "exit_code": 1
+    });
+    let collected = json!({
+        "run_id": "0123456789abcdef00000002", "kind": "StoreCollect", "task": "store-collect-1",
+        "state": "success", "started_at": 1791364300000u64, "duration_ms": 5
+    });
+    let entry = |run: &Value| {
+        json!({
+            "LMX_KIND": run["kind"], "LMX_RUN_ID": run["run_id"], "LMX_SUMMARY": run.to_string()
+        })
+    };
+    let apply = entry(&failed);
+    let collect = entry(&collected);
+    let begin = json!({"LMX_TASK":"system-apply-1","LMX_GENERATION":"g2","MESSAGE":"applying generation g2","_PID":"812"});
+    let end = json!({"LMX_TASK":"system-apply-1","MESSAGE":"failed to build g2","_PID":"812"});
+    let journal = guest.script(
+        "bin/journalctl",
+        &format!(
+            r#"case "$*" in
+  *'-b0'*|*'-b-1'*) exit 1 ;;
+  *'--output-fields=LMX_RUN_ID,LMX_KIND,LMX_SUMMARY --reverse --lines=20 _UID=0 LMX_EVENT=finished')
+    printf '%s\n' '{apply}' '{collect}' ;;
+  *'--reverse --lines=1 _UID=0 LMX_EVENT=finished LMX_KIND=SystemApply')
+    printf '%s\n' '{apply}' ;;
+  *'--reverse --lines=20 _UID=0 LMX_EVENT=finished LMX_KIND=SystemHealth') ;;
+  *'_UID=0 LMX_KIND=SystemApply LMX_RUN_ID={id}') printf '%s\n' '{begin}' '{end}' ;;
+  *'_UID=0 LMX_KIND=SystemHealth LMX_RUN_ID={id}') ;;
+  *) echo 'unexpected query' >&2; exit 1 ;;
+esac
+"#
+        ),
+    );
+    guest.configure(|cfg| cfg["tools"]["journalctl"] = json!(journal));
+    let output = guest.lmx(&["history", "--json"], &guest.config());
+    assert_eq!(
+        answer(&output),
+        json!({"contract": 1, "ok": true, "data": {"operations": [failed, collected]}})
+    );
+    let output = guest.lmx(&["history", "apply", "--limit", "1"], &guest.config());
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for item in ["2026-10-07 09:12:03 UTC", "SystemApply", "failed", "8s", id] {
+        assert!(text.contains(item), "{text}");
+    }
+    let output = guest.lmx(&["history", "health", "--json"], &guest.config());
+    assert_eq!(answer(&output)["data"]["operations"], json!([]));
+
+    let output = guest.lmx(&["logs", "apply", "--run", id], &guest.config());
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("applying generation g2\nfailed to build g2"),
+        "{text}"
+    );
+    let output = guest.lmx(&["logs", "health", "--run", id], &guest.config());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(id));
+    for args in [
+        &["history", "--limit", "0"][..],
+        &["logs", "apply", "--run", "bad-id"],
+        &["logs", "apply", "--run", id, "--previous"],
+    ] {
+        let output = guest.lmx(args, &guest.config());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+}
+
+#[test]
+fn history_reports_an_unreadable_or_unavailable_journal() {
+    let guest = Guest::new();
+    for (path, code) in [
+        (tools().journalctl.clone(), "permission.denied"),
+        (guest.path("missing"), "journal.unavailable"),
+    ] {
+        guest.configure(|cfg| cfg["tools"]["journalctl"] = json!(path));
+        let output = guest.lmx(&["history", "--json"], &guest.config());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).expect("error answer");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"]["code"], code);
+    }
+}
+
+#[test]
 fn dotfiles_link_links_the_entries_into_the_home() {
     let (guest, _) = dotfiles_guest();
     let output = guest.lmx(&["dotfiles", "link"], &guest.config());

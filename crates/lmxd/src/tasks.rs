@@ -7,13 +7,14 @@ use crate::{
     environment,
     journal::Journal,
     paths::{self, Paths},
+    runs::Tracked,
 };
-use lmx_model::Tools;
+use lmx_model::{ApplyPhase, RunState, Tools};
 use solti::{
     Context, Workload,
     process::{self, Command, Local},
 };
-use std::{fs, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 /// Discard larger build lines whole. Apply followers receive a bounded prefix.
 const BUILD_LINE_LIMIT: usize = 64 * 1024;
@@ -147,6 +148,8 @@ impl Operation {
 
 /// One admitted job. The slot key may be shared across differently named jobs.
 pub(crate) struct Input {
+    /// One public run, even if the owner does more work after the process exits.
+    pub(crate) run: Arc<Tracked>,
     /// Stable name used by log readers.
     pub(crate) name: String,
     /// Typed parameters selected by the owner.
@@ -192,12 +195,17 @@ impl Workload<Input> for Setup {
 
     async fn run(&self, ctx: Context, input: Input) -> Result<(), Error> {
         let Input {
+            run,
             name,
             operation,
             timeout,
             capture,
         } = input;
-        let journal = Journal::new(name, operation.kind());
+        run.progress(
+            RunState::Running,
+            matches!(operation, Operation::Apply(_)).then_some(ApplyPhase::Build),
+        );
+        let journal = Journal::new(name, operation.kind(), Arc::clone(&run));
         let ctx = ctx.with_output(capture.output().tee(journal.clone()));
         let mut command = if matches!(operation, Operation::Apply(_)) {
             // Re-check the marker after queueing, off the async worker.
@@ -217,6 +225,7 @@ impl Workload<Input> for Setup {
         if let Ok(out) = &result
             && out.oversized_lines > 0
         {
+            run.skipped(out.oversized_lines);
             if let Capture::Build(run) = &capture {
                 run.skipped(out.oversized_lines);
             }

@@ -2,12 +2,16 @@
 
 use std::{path::Path, time::Duration};
 
+use lmx_model::{RunSummary, valid_run_id};
 use serde_json::Value;
 
 use crate::{FactError, command};
 
 /// Longest wait for `journalctl`; a long build writes many records.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A log query needs the message and the fields used to identify the latest task of a boot.
+const LOG_FIELDS: &str = "--output-fields=MESSAGE,LMX_TASK,LMX_GENERATION,_PID";
 
 /// One record of an `lmxd` task.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,22 +48,85 @@ pub fn records(
         Boot::Current => "-b0",
         Boot::Previous => "-b-1",
     };
-    let filter = format!("LMX_KIND={kind}");
-    let answer = command::output_and_errors(
+    log_records(
+        journalctl,
+        &[LOG_FIELDS, boot, "_UID=0", &format!("LMX_KIND={kind}")],
+    )
+}
+
+/// Output from a specific run, in journal order across all retained boots.
+pub fn by_run(
+    journalctl: &Path,
+    kind: &str,
+    run_id: &str,
+) -> Result<(Vec<Record>, bool), FactError> {
+    if !valid_run_id(run_id) {
+        return Err(FactError::Parse {
+            what: "run ID",
+            detail: "invalid run ID".into(),
+        });
+    }
+    log_records(
         journalctl,
         &[
-            "-o",
-            "json",
-            "--no-pager",
-            "--all",
-            "--output-fields=MESSAGE,LMX_TASK,LMX_GENERATION,_PID",
-            boot,
+            LOG_FIELDS,
             "_UID=0",
-            &filter,
+            &format!("LMX_KIND={kind}"),
+            &format!("LMX_RUN_ID={run_id}"),
         ],
-        TIMEOUT,
-    );
-    let (output, errors) = match answer {
+    )
+}
+
+/// Decodes the output of either log selection.
+fn log_records(journalctl: &Path, selection: &[&str]) -> Result<(Vec<Record>, bool), FactError> {
+    let (output, readable) = query(journalctl, selection)?;
+    Ok((parse(&String::from_utf8_lossy(&output)), readable))
+}
+
+/// The most recent completions, newest first across retained boots. The journal applies the
+/// limit to matching summaries only, without loading process output.
+pub fn history(
+    journalctl: &Path,
+    kind: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<RunSummary>, bool), FactError> {
+    let limit = format!("--lines={limit}");
+    let filter = kind.map(|kind| format!("LMX_KIND={kind}"));
+    let mut args = vec![
+        "--output-fields=LMX_RUN_ID,LMX_KIND,LMX_SUMMARY",
+        "--reverse",
+        &limit,
+        "_UID=0",
+        "LMX_EVENT=finished",
+    ];
+    if let Some(filter) = &filter {
+        args.push(filter);
+    }
+    let (output, readable) = query(journalctl, &args)?;
+    let runs = String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(summary)
+        .collect();
+    Ok((runs, readable))
+}
+
+/// Only complete summaries matching their journal identity count as finished operations.
+fn summary(line: &str) -> Option<RunSummary> {
+    let record: Value = serde_json::from_str(line).ok()?;
+    let run: RunSummary = serde_json::from_str(&text(&record["LMX_SUMMARY"])?).ok()?;
+    (run.state.is_terminal()
+        && valid_run_id(&run.run_id)
+        && text(&record["LMX_RUN_ID"])? == run.run_id
+        && text(&record["LMX_KIND"])? == run.kind)
+        .then_some(run)
+}
+
+/// Reads selected fields, preserving journalctl's distinction between a missing boot and
+/// insufficient permissions, even on successful exit.
+fn query(journalctl: &Path, selection: &[&str]) -> Result<(Vec<u8>, bool), FactError> {
+    let mut args = vec!["-o", "json", "--no-pager", "--all"];
+    args.extend_from_slice(selection);
+    let (output, errors) = match command::output_and_errors(journalctl, &args, TIMEOUT) {
         Err(FactError::Command { stderr, .. }) if unreadable(&stderr) => {
             return Ok((Vec::new(), false));
         }
@@ -68,10 +135,7 @@ pub fn records(
         }
         answer => answer?,
     };
-    Ok((
-        parse(&String::from_utf8_lossy(&output)),
-        !unreadable(&errors),
-    ))
+    Ok((output, !unreadable(&errors)))
 }
 
 /// Whether journalctl says on standard error that the caller cannot see the system's messages.
@@ -138,6 +202,32 @@ mod tests {
         assert_eq!(records[1].message, "hi\u{fffd}");
         assert_eq!(records[2].generation.as_deref(), Some("g2"));
         assert_eq!(records[2].time, 1_791_374_400_000_002);
+    }
+
+    #[test]
+    fn only_reads_finished_operations_with_the_same_journal_identity() {
+        let id = "0123456789abcdef00000001";
+        let mut run = serde_json::json!({
+            "run_id": id, "kind": "StoreCollect", "task": "store-collect-1",
+            "started_at": 123, "duration_ms": 45, "state": "success"
+        });
+        let mut record = serde_json::json!({
+            "LMX_RUN_ID": id, "LMX_KIND": "StoreCollect", "LMX_SUMMARY": run.to_string()
+        });
+        assert_eq!(summary(&record.to_string()).unwrap().duration_ms, 45);
+        record["LMX_SUMMARY"] = Value::from(run.to_string().into_bytes());
+        assert_eq!(summary(&record.to_string()).unwrap().run_id, id);
+        record["LMX_KIND"] = "StoreRoots".into();
+        assert!(summary(&record.to_string()).is_none());
+        record["LMX_KIND"] = "StoreCollect".into();
+        record["LMX_RUN_ID"] = "0123456789abcdef00000002".into();
+        assert!(summary(&record.to_string()).is_none());
+        record["LMX_RUN_ID"] = id.into();
+        run["state"] = "running".into();
+        record["LMX_SUMMARY"] = run.to_string().into();
+        assert!(summary(&record.to_string()).is_none());
+        assert!(summary("{}").is_none());
+        assert!(summary("-- No entries --").is_none());
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod config;
 mod contract;
 mod help;
 mod owner;
+mod run;
 mod status;
 mod store;
 mod version;
@@ -51,6 +52,7 @@ pub use owner::{
     CONVERGED, Condition, DEGRADED, DISK_LOW, FINALIZE_FAILED, OUT_OF_DATE, Operation, Owner,
     RESTART_REQUIRED,
 };
+pub use run::{RunList, RunState, RunSummary, WatchEvent, valid_run_id};
 pub use status::{DiskUsage, Generations, Interface, Problem, Status};
 pub use store::{Reserve, Shortage};
 pub use version::Version;

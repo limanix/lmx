@@ -1,8 +1,9 @@
-//! `lmx` with a running `lmxd`: the owner part of `status`, `store reserve`, `apply` and the wait for
-//! a converged generation.
+//! `lmx` with a running `lmxd`: the owner part of `status`, `op`, `store reserve`, `apply` and
+//! the wait for a converged generation.
 
 use std::{
     env, fs,
+    io::{BufRead, BufReader},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -20,7 +21,10 @@ const NIX_STORE: &str = r#"#!/bin/sh
 root=$(@dirname@ "$(@dirname@ "$0")")
 printf '%s\n' "$*" >> "$root/calls"
 case "$*" in
-  "--gc --quiet") @sleep@ 2; @cp@ "$root/disk-after.json" "$root/disk.json" ;;
+  "--gc --quiet")
+    while [ -e "$root/hold-collection" ]; do @sleep@ 0.1; done
+    @sleep@ 2
+    @cp@ "$root/disk-after.json" "$root/disk.json" ;;
   "--gc --print-roots")
     echo '/proc/1/environ -> /nix/store/aaaa-glibc'
     echo '/home/dev/project/.direnv/flake-inputs/cccc-source -> /nix/store/cccc-source' ;;
@@ -233,6 +237,21 @@ impl Guest {
         command
     }
 
+    fn operations(&self) -> Vec<Value> {
+        let output = self
+            .lmx(&["op", "--json"])
+            .output()
+            .expect("list operations");
+        assert!(output.status.success(), "{output:?}");
+        let list = answer(&output);
+        assert_eq!(list["contract"], 1);
+        assert_eq!(list["ok"], true);
+        list["data"]["operations"]
+            .as_array()
+            .expect("operations")
+            .clone()
+    }
+
     fn path(&self, relative: &str) -> PathBuf {
         self.root.path().join(relative)
     }
@@ -360,6 +379,7 @@ fn answer(output: &Output) -> Value {
 #[test]
 fn concurrent_reserves_share_one_collection() {
     let guest = Guest::new(usage(15), usage(30));
+    guest.write("hold-collection", "");
     let first = guest
         .lmx(&["store", "reserve", "--json"])
         .spawn()
@@ -369,6 +389,12 @@ fn concurrent_reserves_share_one_collection() {
         .spawn()
         .expect("run lmx");
 
+    guest.wait_for_call("--gc --quiet");
+    let active = guest.operations();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0]["kind"], "StoreCollect");
+    let id = active[0]["run_id"].as_str().expect("collection ID");
+    fs::remove_file(guest.path("hold-collection")).expect("release collection");
     for child in [first, second] {
         let output = child.wait_with_output().expect("wait for lmx");
         assert!(output.status.success(), "{output:?}");
@@ -378,6 +404,16 @@ fn concurrent_reserves_share_one_collection() {
         assert_eq!(answer["data"]["freed_bytes"], 150 << 20);
         assert_eq!(answer["data"]["after"]["free_bytes"], 300 << 20);
     }
+    let watch = guest
+        .lmx(&["op", "watch", id, "--json"])
+        .output()
+        .expect("watch collection");
+    assert!(watch.status.success(), "{watch:?}");
+    let result = json_lines(&watch);
+    let last = result.last().expect("collection outcome");
+    assert_eq!(last["data"]["run_id"], id);
+    assert_eq!(last["data"]["state"], "success");
+    assert!(guest.operations().is_empty());
     assert_eq!(guest.calls(), ["--gc --quiet"]);
 }
 
@@ -570,6 +606,176 @@ exit 17
 }
 
 #[test]
+fn unknown_operation_queries_do_not_start_work() {
+    let guest = Guest::new(usage(5), usage(5));
+    for action in ["show", "watch"] {
+        let output = guest
+            .lmx(&["op", action, "0123456789abcdef0123456789abcdef", "--json"])
+            .output()
+            .expect("query an unknown operation");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = answer(&output);
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["code"], "operation.not_found");
+    }
+    assert!(guest.operations().is_empty());
+    assert!(guest.calls().is_empty());
+}
+
+#[test]
+fn an_apply_covers_reservation_and_an_environment_failure_after_a_successful_build() {
+    let guest = Guest::new(usage(15), usage(30));
+    guest.mount("g2", "g1", "g1", 1);
+    guest.write("hold-collection", "");
+    guest.write(
+        "etc/limanix",
+        "a file where the environment directory should be",
+    );
+    let started = guest
+        .lmx(&["apply", "-g", "g2", "--json"])
+        .output()
+        .expect("start a detached apply");
+    assert!(started.status.success(), "{started:?}");
+    guest.wait_for_call("--gc --quiet");
+    let active = guest.operations();
+    assert_eq!(active.len(), 2, "{active:?}");
+    let apply = active
+        .iter()
+        .find(|run| run["kind"] == "SystemApply")
+        .expect("the apply is visible during reserve");
+    let id = apply["run_id"].as_str().expect("apply ID");
+    assert_eq!(apply["step"], "reserve");
+    assert!(
+        active
+            .iter()
+            .any(|run| run["kind"] == "StoreCollect" && run["run_id"] != id)
+    );
+
+    fs::remove_file(guest.path("hold-collection")).expect("release collection");
+    let output = guest
+        .lmx(&["op", "watch", id, "--json"])
+        .output()
+        .expect("watch the apply");
+    assert!(output.status.success(), "{output:?}");
+    let lines = json_lines(&output);
+    let outcome = lines.last().expect("apply outcome");
+    assert_eq!(outcome["ok"], true);
+    assert_eq!(outcome["data"]["run_id"], id);
+    assert_eq!(outcome["data"]["state"], "failed");
+    assert_eq!(outcome["data"]["step"], "environment");
+    assert_eq!(outcome["data"]["error_code"], "apply.environment_failed");
+    assert!(guest.operations().is_empty());
+}
+
+#[test]
+fn watching_a_build_shares_its_outcome_and_only_root_can_request_output() {
+    let guest = Guest::new(usage(50), usage(50));
+    guest.mount("g2", "g1", "g1", 1);
+    // Hold the process until both watchers have answered. Bound the wait even if a watcher
+    // fails to send its initial snapshot.
+    executable(
+        &guest.path("bin/nixos-rebuild"),
+        r#"#!/bin/sh
+root=${0%/bin/*}
+echo nixos-rebuild >> "$root/calls"
+i=0
+while [ ! -e "$root/release" ]; do
+  i=$((i+1))
+  [ "$i" -lt 300 ] || exit 99
+  @sleep@ 0.1
+done
+echo "HTTP_PROXY=$HTTP_PROXY"
+exit 17
+"#,
+    );
+    let apply = guest
+        .lmx(&["apply", "-g", "g2", "--json"])
+        .output()
+        .expect("start a detached apply");
+    assert!(apply.status.success(), "{apply:?}");
+    guest.wait_for_call("nixos-rebuild");
+    let active = guest.operations();
+    assert_eq!(active.len(), 1);
+    let id = active[0]["run_id"].as_str().expect("apply ID");
+    assert!(lmx_model::valid_run_id(id));
+    let show = || {
+        let output = guest
+            .lmx(&["op", "show", id, "--json"])
+            .output()
+            .expect("show the apply");
+        assert!(output.status.success(), "{output:?}");
+        answer(&output)["data"].clone()
+    };
+    let running = show();
+    assert_eq!(running["run_id"], id);
+    assert_eq!(running["kind"], "SystemApply");
+    assert_eq!(running["task"], "system-apply-1");
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["step"], "build");
+    assert_eq!(running["generation"], "g2");
+    assert!(running["started_at"].as_u64().is_some_and(|time| time > 0));
+
+    let root = rustix::process::geteuid().is_root();
+    let watch = |with_output| {
+        let mut command = guest.lmx(&["op", "watch", id, "--json"]);
+        if with_output {
+            command.arg("--output");
+        }
+        let mut child = command.spawn().expect("watch the build");
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().expect("watch stdout"))
+            .read_line(&mut line)
+            .expect("first watch response");
+        let first: Value = serde_json::from_str(&line).expect("JSON watch response");
+        if with_output && !root {
+            assert_eq!(first["ok"], false);
+            assert_eq!(first["error"]["code"], "permission.denied");
+        } else {
+            assert_eq!(first["event"], "snapshot");
+            assert_eq!(first["operation"]["run_id"], id);
+            assert_eq!(first["operation"]["step"], "build");
+        }
+        child
+    };
+    let plain = watch(false);
+    let privileged = watch(true);
+    guest.write("release", "");
+    let output = plain.wait_with_output().expect("finish watching");
+    assert!(output.status.success(), "{output:?}");
+    let lines = json_lines(&output);
+    let (last, events) = lines.split_last().expect("watch outcome");
+    assert!(events.iter().all(|event| event["event"] == "snapshot"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("HTTP_PROXY"));
+    assert_eq!(last["contract"], 1);
+    assert_eq!(last["ok"], true);
+    let failed = &last["data"];
+    assert_eq!(failed["run_id"], id);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["error_code"], "apply.build_failed");
+    assert_eq!(failed["exit_code"], 17);
+    assert_eq!(failed["started_at"], running["started_at"]);
+    assert!(failed["duration_ms"].as_u64().unwrap() >= running["duration_ms"].as_u64().unwrap());
+
+    let output = privileged
+        .wait_with_output()
+        .expect("finish watching with output");
+    if root {
+        assert!(output.status.success(), "{output:?}");
+        let lines = json_lines(&output);
+        assert!(lines.contains(&json!({
+            "event": "output", "stream": "stdout", "line": "HTTP_PROXY=http://proxy:3128"
+        })));
+        assert_eq!(lines.last(), Some(last));
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(show(), *failed);
+    assert!(guest.operations().is_empty());
+    assert_eq!(guest.calls(), ["nixos-rebuild"]);
+}
+
+#[test]
 fn a_cancel_stops_the_build_and_its_followers() {
     let guest = Guest::new(usage(50), usage(50));
     guest.mount("g2", "g1", "g1", 1);
@@ -580,11 +786,17 @@ fn a_cancel_stops_the_build_and_its_followers() {
         .expect("run lmx");
     guest.wait_for_call("nixos-rebuild");
 
+    let active = guest.operations();
+    assert_eq!(active.len(), 1);
+    let id = active[0]["run_id"].as_str().expect("apply ID");
     let joined = guest
         .lmx(&["apply", "-g", "g2", "--json"])
         .output()
         .expect("join apply");
     assert_eq!(answer(&joined)["data"]["state"], "running");
+    let active = guest.operations();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["run_id"], id);
     let status = guest
         .lmx(&["status", "--json"])
         .output()
@@ -619,6 +831,17 @@ fn a_cancel_stops_the_build_and_its_followers() {
         lines.last().expect("an answer")["error"]["code"],
         "apply.cancelled"
     );
+    let watched = guest
+        .lmx(&["op", "watch", id, "--json"])
+        .output()
+        .expect("watch a finished apply");
+    assert!(watched.status.success(), "{watched:?}");
+    let outcome = answer(&watched);
+    assert_eq!(outcome["ok"], true);
+    assert_eq!(outcome["data"]["run_id"], id);
+    assert_eq!(outcome["data"]["state"], "cancelled");
+    assert_eq!(outcome["data"]["error_code"], "apply.cancelled");
+    assert!(guest.operations().is_empty());
     let again = guest
         .lmx(&["apply", "cancel", "-g", "g2", "--json"])
         .output()

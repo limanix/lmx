@@ -13,6 +13,7 @@ publish = false
 
 [dependencies]
 clap         = { workspace = true }
+getrandom    = { workspace = true }
 lmx-facts    = { workspace = true }
 lmx-ipc      = { workspace = true }
 lmx-model    = { workspace = true }

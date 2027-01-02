@@ -1,8 +1,7 @@
-//! `lmx logs KIND`: the output of the latest run of an `lmxd` task kind, from the journal.
+//! `lmx logs KIND`: output of a specific run or the latest run of an `lmxd` task kind.
 //!
-//! The journal is the history: `lmxd` keeps its runs in memory only, and an apply ends with a
-//! restart. `--previous` reads the boot before the running one, such as the one that built the
-//! running generation.
+//! `--previous` reads the boot before the running one, such as the one that built the running
+//! generation. `--run` selects one task across all boots retained in the journal.
 
 use std::{io, process::ExitCode};
 
@@ -11,37 +10,59 @@ use lmx_facts::journal::{self, Boot, Record};
 use crate::{cli::LogKind, output, system::System};
 
 /// Runs `lmx logs KIND`.
-pub(crate) fn run(system: &System, kind: LogKind, previous: bool) -> io::Result<ExitCode> {
-    let boot = if previous {
-        Boot::Previous
-    } else {
-        Boot::Current
-    };
+pub(crate) fn run(
+    system: &System,
+    kind: LogKind,
+    previous: bool,
+    run_id: Option<&str>,
+) -> io::Result<ExitCode> {
     let name = kind.name();
-    let (records, readable) = match journal::records(&system.journalctl(), kind.task_kind(), boot) {
+    let journalctl = system.journalctl();
+    let answer = match run_id {
+        Some(id) => journal::by_run(&journalctl, kind.task_kind(), id),
+        None => {
+            let boot = if previous {
+                Boot::Previous
+            } else {
+                Boot::Current
+            };
+            journal::records(&journalctl, kind.task_kind(), boot)
+        }
+    };
+    let (records, readable) = match answer {
         Ok(answer) => answer,
         Err(error) => {
             eprintln!("lmx: the journal cannot be read: {error}");
             return Ok(ExitCode::from(output::FAILURE));
         }
     };
-    match latest(&records) {
-        Some(run) => {
+    let selected = if run_id.is_some() {
+        (!records.is_empty()).then(|| records.iter().collect())
+    } else {
+        latest(&records)
+    };
+    match (selected, run_id) {
+        (Some(run), _) => {
             output::write_text(&render(&run))?;
             Ok(ExitCode::SUCCESS)
         }
-        None if !readable => {
+        (None, _) if !readable => {
+            let selection = run_id.map_or_else(String::new, |id| format!(" --run {id}"));
             eprintln!(
                 "lmx: the journal of lmxd is readable by root and the groups wheel and \
-                 systemd-journal; run sudo lmx logs {name}"
+                 systemd-journal; run sudo lmx logs {name}{selection}"
             );
             Ok(ExitCode::from(output::FAILURE))
         }
-        None if previous => {
+        (None, Some(id)) => {
+            eprintln!("lmx: no journal entries for {name} run {id}");
+            Ok(ExitCode::from(output::FAILURE))
+        }
+        (None, None) if previous => {
             eprintln!("lmx: no {name} ran in the previous boot");
             Ok(ExitCode::from(output::FAILURE))
         }
-        None => {
+        (None, None) => {
             eprintln!("lmx: no {name} ran in this boot; try lmx logs {name} --previous");
             Ok(ExitCode::from(output::FAILURE))
         }
@@ -84,7 +105,7 @@ fn render(run: &[&Record]) -> String {
 }
 
 /// `micros` since the Unix epoch as a UTC date and time, such as `2026-10-07 09:12:03 UTC`.
-fn utc(micros: u64) -> String {
+pub(crate) fn utc(micros: u64) -> String {
     let seconds = micros / 1_000_000;
     let (days, of_day) = (seconds / 86_400, seconds % 86_400);
     let shifted = days + 719_468;

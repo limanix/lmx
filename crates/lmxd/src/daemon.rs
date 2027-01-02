@@ -71,6 +71,9 @@ pub enum Error {
     /// The local process budget could not be initialized.
     #[error("local process budget: {0}")]
     Process(#[from] solti::process::Error),
+    /// A daemon nonce for operation IDs could not be generated.
+    #[error("operation ID initialization: {0}")]
+    Nonce(getrandom::Error),
     /// The keyed runner could not be initialized.
     #[error("task runner: {0}")]
     Runner(#[from] solti::runner::Error),

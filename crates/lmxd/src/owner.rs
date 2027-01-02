@@ -10,7 +10,9 @@ use lmx_ipc::{
         reserve_response::Outcome,
     },
 };
-use lmx_model::{Apply, ApplyEvent, ApplyState, Condition, ErrorBody, ErrorCode, Operation, Owner};
+use lmx_model::{
+    Apply, ApplyEvent, ApplyState, Condition, ErrorBody, ErrorCode, Operation, Owner, WatchEvent,
+};
 use serde_json::Map;
 use solti::runner::Phase;
 use tokio::sync::{broadcast, mpsc};
@@ -23,6 +25,7 @@ use crate::{
     launch::Tasks,
     observer::{self, Finalize, Health, Observer},
     paths::{self, Paths},
+    runs::Subscription,
     store::Store,
     tasks::Kind,
 };
@@ -73,6 +76,32 @@ impl OwnerService {
 
 #[tonic::async_trait]
 impl proto::owner_server::Owner for OwnerService {
+    type WatchStream = ReceiverStream<Result<proto::WatchEvent, Status>>;
+
+    async fn operations(
+        &self,
+        request: Request<proto::OperationsRequest>,
+    ) -> Result<Response<proto::OperationsResponse>, Status> {
+        let records = self
+            .runner
+            .runs
+            .list(&request.get_ref().run_id)
+            .ok_or_else(not_found)?;
+        Ok(Response::new(proto::OperationsResponse {
+            operations: records.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn watch(
+        &self,
+        request: Request<proto::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let subscription = subscribe(&self.runner.runs, &request)?;
+        let (events, stream) = mpsc::channel(FOLLOW_BUFFER);
+        tokio::spawn(watch(subscription, events));
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+
     type ApplyStream = ReceiverStream<Result<proto::ApplyEvent, Status>>;
 
     async fn status(
@@ -149,6 +178,56 @@ impl proto::owner_server::Owner for OwnerService {
     }
 }
 
+/// Only a root peer may subscribe to output. Apply and reserve also trust the
+/// daemon UID during unprivileged tests, which grants no access here.
+fn subscribe(
+    runs: &crate::runs::Registry,
+    request: &Request<proto::WatchRequest>,
+) -> Result<Subscription, Status> {
+    let peer = request.extensions().get::<Peer>();
+    let args = request.get_ref();
+    if args.output && !peer.is_some_and(|peer| peer.uid == 0) {
+        return Err(Status::permission_denied(
+            "Only root may watch process output.",
+        ));
+    }
+    runs.watch(&args.run_id, args.output).ok_or_else(not_found)
+}
+
+/// Missing and expired IDs have the same read-only result.
+fn not_found() -> Status {
+    Status::not_found("No such active or recent operation. Check sudo lmx history.")
+}
+
+/// Send the initial state, then changes through the final snapshot. A disconnected
+/// reader releases its subscription immediately, even during a silent build.
+async fn watch(
+    mut subscription: Subscription,
+    events: mpsc::Sender<Result<proto::WatchEvent, Status>>,
+) {
+    let mut event = WatchEvent::Snapshot {
+        operation: subscription.initial,
+    };
+    loop {
+        let terminal =
+            matches!(&event, WatchEvent::Snapshot { operation } if operation.state.is_terminal());
+        if events.send(Ok(event.into())).await.is_err() || terminal {
+            return;
+        }
+        let Some(changes) = &mut subscription.changes else {
+            return;
+        };
+        event = tokio::select! {
+            () = events.closed() => return,
+            next = changes.recv() => match next {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => WatchEvent::Lagged { skipped },
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        };
+    }
+}
+
 /// Passes the messages of an apply to a follower until the outcome, or until it disconnects.
 async fn forward(
     mut messages: broadcast::Receiver<Message>,
@@ -184,6 +263,7 @@ fn denied(message: &str) -> ErrorBody {
 /// Map active tasks to the established owner API labels.
 fn operations(runner: &Tasks) -> Vec<Operation> {
     runner
+        .executor
         .active()
         .into_iter()
         .filter_map(|job| {
@@ -205,4 +285,52 @@ fn operations(runner: &Tasks) -> Vec<Operation> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lmx_model::{OutputStream, RunState};
+    use solti::runtime::Stream;
+    use tonic::Code;
+
+    #[tokio::test]
+    async fn output_requires_a_root_peer_and_a_finished_watch_never_replays_it() {
+        let runs = crate::runs::Registry::new(1);
+        let task = "store-roots-1";
+        let run = runs.prepare(task, Kind::StoreRoots, None);
+        runs.admit(&run);
+        let mut request = Request::new(proto::WatchRequest {
+            run_id: run.id.clone(),
+            output: true,
+        });
+        for uid in [None, Some(501)] {
+            if let Some(uid) = uid {
+                request.extensions_mut().insert(Peer { uid });
+            }
+            assert!(
+                matches!(subscribe(&runs, &request), Err(status) if status.code() == Code::PermissionDenied)
+            );
+        }
+        request.extensions_mut().insert(Peer { uid: 0 });
+        let sub = subscribe(&runs, &request).expect("root may follow output");
+        let (events, mut stream) = mpsc::channel(4);
+        run.line(Stream::Stderr, b"root path");
+        runs.finish(task, RunState::Success, None, None);
+        watch(sub, events).await;
+        let mut next = || WatchEvent::try_from(stream.try_recv().unwrap().unwrap()).unwrap();
+        assert!(matches!(next(), WatchEvent::Snapshot { .. }));
+        assert_eq!(
+            next(),
+            WatchEvent::Output {
+                stream: OutputStream::Stderr,
+                line: "root path".into(),
+                truncated: false
+            }
+        );
+        assert!(
+            matches!(next(), WatchEvent::Snapshot { operation } if operation.state == RunState::Success)
+        );
+        assert!(subscribe(&runs, &request).unwrap().changes.is_none());
+    }
 }

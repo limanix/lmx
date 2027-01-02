@@ -16,7 +16,7 @@ use std::{
 
 use lmx_model::{
     Apply, ApplyEvent, ApplyPhase, ApplyState, BuildFailure, CancelApply, ErrorBody, ErrorCode,
-    OutputStream,
+    OutputStream, RunState,
 };
 use serde_json::{Map, Value};
 use solti::runtime::{Record, Stream};
@@ -27,6 +27,7 @@ use crate::{
     environment,
     launch::{self, Ended, Tasks},
     paths::{self, MOUNT_READ, Paths},
+    runs::{Registry, Tracked},
     store::Store,
     tasks::{Kind, Operation},
 };
@@ -35,7 +36,7 @@ use crate::{
 const BACKLOG: usize = 1024;
 
 /// Keep the same 4 KiB prefix per output event as earlier LMX releases.
-const OUTPUT_PREFIX: usize = 4096;
+pub(crate) const OUTPUT_PREFIX: usize = 4096;
 
 /// What `nix` prints, in lowercase, when the disk is full.
 const DISK_FULL: &[u8] = b"no space left on device";
@@ -76,6 +77,8 @@ pub(crate) struct Run {
     inputs: PathBuf,
     /// Name of the run and of its build task.
     name: String,
+    /// The same run is visible during reserve, build and environment installation.
+    tracked: Arc<Tracked>,
     /// Followers and outcome.
     progress: SyncMutex<Progress>,
     /// Becomes `true` when the apply is cancelled.
@@ -86,8 +89,11 @@ pub(crate) struct Run {
 
 impl Run {
     /// A run of `generation` named `name`, without followers.
-    fn new(generation: &str, name: String, inputs: PathBuf) -> Self {
+    fn new(registry: &Registry, generation: &str, name: String, inputs: PathBuf) -> Self {
+        let tracked = registry.prepare(&name, Kind::SystemApply, Some(generation));
+        registry.admit(&tracked);
         Self {
+            tracked,
             generation: generation.to_owned(),
             inputs,
             name,
@@ -107,13 +113,39 @@ impl Run {
 
     /// Tells the followers about `event`.
     fn event(&self, event: ApplyEvent) {
+        if let ApplyEvent::Phase { phase } = &event {
+            let state = if *phase == ApplyPhase::Build {
+                RunState::Pending
+            } else {
+                RunState::Running
+            };
+            self.tracked.progress(state, Some(*phase));
+        }
         let _ = self.progress().messages.send(Message::Event(event));
     }
 
     /// Records the outcome and tells the followers.
-    fn finish(&self, outcome: Result<Apply, ErrorBody>) {
+    fn finish(&self, registry: &Registry, outcome: Result<Apply, ErrorBody>) {
         let mut progress = self.progress();
         progress.outcome = Some(outcome.clone());
+        // A zero exit from nixos-rebuild alone does not mean the apply succeeded.
+        let (state, code, exit) = match &outcome {
+            Ok(_) => (RunState::Success, None, None),
+            Err(error) => {
+                let state = if error.code == ErrorCode::ApplyCancelled {
+                    RunState::Cancelled
+                } else {
+                    RunState::Failed
+                };
+                let exit = error
+                    .details
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| n.try_into().ok());
+                (state, Some(error.code.clone()), exit)
+            }
+        };
+        registry.finish(&self.name, state, code, exit);
         let _ = progress.messages.send(Message::Outcome(outcome));
     }
 
@@ -247,7 +279,7 @@ impl Applier {
                 Decision::Start => {
                     let number = self.created.fetch_add(1, Ordering::Relaxed) + 1;
                     let name = format!("{}-{number}", Kind::SystemApply.task_prefix());
-                    let run = Arc::new(Run::new(generation, name, inputs));
+                    let run = Arc::new(Run::new(&self.runner.runs, generation, name, inputs));
                     let joined = run.join();
                     *current = Some(Arc::clone(&run));
                     tokio::spawn(Arc::clone(self).drive(run));
@@ -293,6 +325,7 @@ impl Applier {
 
     /// Runs the steps of `run` and records its outcome.
     async fn drive(self: Arc<Self>, run: Arc<Run>) {
+        run.tracked.progress(RunState::Running, None);
         let (task, kind, generation) = (
             run.name.as_str(),
             Kind::SystemApply.name(),
@@ -300,6 +333,7 @@ impl Applier {
         );
         tracing::info!(
             lmx_task = task,
+            lmx_run_id = %run.tracked.id,
             lmx_kind = kind,
             lmx_generation = generation,
             "applying generation {generation}"
@@ -322,18 +356,21 @@ impl Applier {
         match &outcome {
             Ok(_) => tracing::info!(
                 lmx_task = task,
+                lmx_run_id = %run.tracked.id,
                 lmx_kind = kind,
                 lmx_generation = generation,
                 "built generation {generation}"
             ),
             Err(error) if error.code == ErrorCode::ApplyCancelled => tracing::info!(
                 lmx_task = task,
+                lmx_run_id = %run.tracked.id,
                 lmx_kind = kind,
                 lmx_generation = generation,
                 "apply of generation {generation} cancelled"
             ),
             Err(error) => tracing::warn!(
                 lmx_task = task,
+                lmx_run_id = %run.tracked.id,
                 lmx_kind = kind,
                 lmx_generation = generation,
                 error = error.message,
@@ -341,7 +378,7 @@ impl Applier {
                 error.message
             ),
         }
-        run.finish(outcome);
+        run.finish(&self.runner.runs, outcome);
     }
 
     /// Reserve and build, then finish installing the environment after a successful build.
@@ -390,6 +427,7 @@ impl Applier {
             name,
             Operation::Apply(run.generation.clone()),
             Capture::Build(Arc::clone(run)),
+            &run.tracked,
         )
         .map_err(|error| {
             failure(
@@ -399,6 +437,7 @@ impl Applier {
         })?;
         tracing::info!(
             lmx_task = name,
+            lmx_run_id = %run.tracked.id,
             lmx_kind = Kind::SystemApply.name(),
             lmx_generation = run.generation,
             "building generation {}",
@@ -590,11 +629,13 @@ mod tests {
     #[test]
     fn decides_between_join_replace_and_start() {
         let g1 = Arc::new(Run::new(
+            &Registry::new(0),
             "g1",
             "system-apply-1".into(),
             "/mnt/limanix/g1".into(),
         ));
         let g2 = Arc::new(Run::new(
+            &Registry::new(0),
             "g2",
             "system-apply-2".into(),
             "/mnt/limanix/g2".into(),
@@ -632,14 +673,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_follower_that_joins_first_sees_every_message() {
-        let run = Run::new("g1", "system-apply-1".into(), "/mnt/limanix/g1".into());
+        let registry = Registry::new(0);
+        let run = Run::new(
+            &registry,
+            "g1",
+            "system-apply-1".into(),
+            "/mnt/limanix/g1".into(),
+        );
         let Joined::Following(mut messages) = run.join() else {
             panic!("a new run has no outcome");
         };
         run.event(ApplyEvent::Phase {
             phase: ApplyPhase::Environment,
         });
-        run.finish(Ok(restart_required("g1")));
+        run.finish(&registry, Ok(restart_required("g1")));
 
         assert!(matches!(
             messages.recv().await,

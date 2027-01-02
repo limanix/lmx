@@ -6,13 +6,17 @@
 use std::{fmt, future::Future, io, path::Path, process::ExitCode, time::Duration};
 
 use lmx_ipc::{
-    ApplyMessage,
+    ApplyMessage, proto,
     proto::{
-        ApplyRequest, CancelApplyRequest, ReserveRequest, StatusRequest, owner_client::OwnerClient,
+        ApplyRequest, CancelApplyRequest, OperationsRequest, ReserveRequest, StatusRequest,
+        WatchRequest, owner_client::OwnerClient,
     },
-    tonic::{Code, Status, transport::Channel},
+    tonic::{Code, Status, Streaming, transport::Channel},
 };
-use lmx_model::{Apply, ApplyEvent, CancelApply, ErrorBody, ErrorCode, Owner, Reserve};
+use lmx_model::{
+    Apply, ApplyEvent, CancelApply, ErrorBody, ErrorCode, Owner, Reserve, RunList, RunSummary,
+    WatchEvent,
+};
 use serde_json::Map;
 
 use crate::output;
@@ -32,6 +36,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum CallError {
     /// `lmxd` could not be reached, did not answer in time, or reported itself unavailable.
     Unavailable(String),
+    /// The daemon rejected a query for an operation.
+    Rejected(ErrorBody),
     /// `lmxd` answered outside its protocol, or the call could not be made.
     Failed(String),
     /// An answer could not be passed on, such as an event to a closed standard output.
@@ -39,6 +45,20 @@ pub(crate) enum CallError {
 }
 
 impl CallError {
+    /// Operation queries return their errors as gRPC statuses.
+    fn query(status: Status) -> Self {
+        let code = match status.code() {
+            Code::NotFound => ErrorCode::OperationNotFound,
+            Code::PermissionDenied => ErrorCode::PermissionDenied,
+            _ => return Self::from_status(&status),
+        };
+        Self::Rejected(ErrorBody {
+            code,
+            message: status.message().to_owned(),
+            details: Map::new(),
+        })
+    }
+
     /// Error of a call that ended with gRPC `status`.
     fn from_status(status: &Status) -> Self {
         let message = format!("lmxd did not answer: {}", status.message());
@@ -54,9 +74,99 @@ impl fmt::Display for CallError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(message) | Self::Failed(message) => formatter.write_str(message),
+            Self::Rejected(error) => formatter.write_str(&error.message),
             Self::Output(error) => write!(formatter, "{error}"),
         }
     }
+}
+
+/// Lists active operations, or asks for one run when `run_id` is nonempty.
+pub(crate) fn operations(socket: &Path, run_id: &str) -> Result<RunList, CallError> {
+    block_on(async {
+        let call = async {
+            let mut client = connect(socket).await?;
+            let response = client
+                .operations(OperationsRequest {
+                    run_id: run_id.to_owned(),
+                })
+                .await
+                .map_err(CallError::query)?;
+            let operations = response
+                .into_inner()
+                .operations
+                .into_iter()
+                .map(RunSummary::try_from)
+                .collect::<Result<_, _>>()
+                .map_err(|error| CallError::Failed(error.to_string()))?;
+            Ok(RunList { operations })
+        };
+        tokio::time::timeout(PROBE_TIMEOUT, call)
+            .await
+            .unwrap_or_else(|_| Err(silent(PROBE_TIMEOUT)))
+    })
+}
+
+/// Watches an existing run without submitting work. Bound the first reply only:
+/// a build can run for a long time without changing its state or writing output.
+pub(crate) fn watch(
+    socket: &Path,
+    run_id: &str,
+    output: bool,
+    mut event: impl FnMut(WatchEvent) -> io::Result<()>,
+) -> Result<RunSummary, CallError> {
+    block_on(async {
+        let subscribe = async {
+            let mut client = connect(socket).await?;
+            let request = WatchRequest {
+                run_id: run_id.to_owned(),
+                output,
+            };
+            let mut stream = client
+                .watch(request)
+                .await
+                .map_err(CallError::query)?
+                .into_inner();
+            let first = next_event(&mut stream).await?;
+            if !matches!(first, WatchEvent::Snapshot { .. }) {
+                return Err(CallError::Failed(
+                    "lmxd omitted the initial snapshot".into(),
+                ));
+            }
+            Ok::<_, CallError>((stream, first))
+        };
+        let (mut stream, mut update) = tokio::time::timeout(PROBE_TIMEOUT, subscribe)
+            .await
+            .map_err(|_| silent(PROBE_TIMEOUT))??;
+        loop {
+            match update {
+                WatchEvent::Snapshot { operation } if operation.run_id != run_id => {
+                    return Err(CallError::Failed("lmxd returned a different run".into()));
+                }
+                WatchEvent::Snapshot { operation } if operation.state.is_terminal() => {
+                    return Ok(operation);
+                }
+                WatchEvent::Output { .. } if !output => {}
+                update => event(update).map_err(CallError::Output)?,
+            }
+            update = next_event(&mut stream).await?;
+        }
+    })
+}
+
+/// Only a terminal snapshot can finish a watch successfully.
+async fn next_event(stream: &mut Streaming<proto::WatchEvent>) -> Result<WatchEvent, CallError> {
+    let message = stream
+        .message()
+        .await
+        .map_err(|status| match status.code() {
+            Code::NotFound | Code::PermissionDenied => CallError::query(status),
+            _ => CallError::Unavailable(format!(
+                "lmxd stopped answering during the watch: {}",
+                status.message()
+            )),
+        })?
+        .ok_or_else(|| CallError::Unavailable("lmxd ended the watch without an outcome".into()))?;
+    WatchEvent::try_from(message).map_err(|error| CallError::Failed(error.to_string()))
 }
 
 /// Asks `lmxd` on `socket` for its state, waiting at most [`STATUS_TIMEOUT`].
@@ -176,6 +286,7 @@ pub(crate) fn report(error: CallError, json: bool) -> io::Result<ExitCode> {
             eprintln!("lmx: {message}");
             Ok(ExitCode::from(output::FAILURE))
         }
+        CallError::Rejected(error) => output::failure(json, error, output::FAILURE),
         CallError::Output(error) => Err(error),
     }
 }

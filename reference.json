@@ -134,6 +134,96 @@
       "checks": []
     },
     {
+      "name": "lmx op",
+      "usage": "lmx op [--json]\nlmx op show ID [--json]\nlmx op watch ID [--output] [--json]",
+      "about": "List active lmxd operations or inspect a run by ID",
+      "details": null,
+      "privileges": "A running `lmxd`",
+      "args": [
+        {
+          "name": "--json",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Answer with the JSON host contract instead of text",
+          "details": null
+        }
+      ],
+      "checks": []
+    },
+    {
+      "name": "lmx op show",
+      "usage": "lmx op show ID [--json]",
+      "about": "Show one active or recently completed operation by run ID",
+      "details": null,
+      "privileges": "A running `lmxd`",
+      "args": [
+        {
+          "name": "ID",
+          "short": null,
+          "value": null,
+          "required": true,
+          "default": null,
+          "values": [],
+          "about": "Run ID from lmx op",
+          "details": null
+        },
+        {
+          "name": "--json",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Answer with the JSON host contract instead of text",
+          "details": null
+        }
+      ],
+      "checks": []
+    },
+    {
+      "name": "lmx op watch",
+      "usage": "lmx op watch ID [--output] [--json]",
+      "about": "Follow an existing operation until it ends. Disconnecting leaves it running",
+      "details": null,
+      "privileges": "A running `lmxd`. Only root may use `--output`",
+      "args": [
+        {
+          "name": "ID",
+          "short": null,
+          "value": null,
+          "required": true,
+          "default": null,
+          "values": [],
+          "about": "Run ID from lmx op",
+          "details": null
+        },
+        {
+          "name": "--json",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Answer with the JSON host contract instead of text",
+          "details": null
+        },
+        {
+          "name": "--output",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Include live process output. Requires root",
+          "details": null
+        }
+      ],
+      "checks": []
+    },
+    {
       "name": "lmx doctor",
       "usage": "lmx doctor [--json]",
       "about": "Diagnose the configuration, lmxd and the generations, with what to do next",
@@ -237,9 +327,70 @@
       ]
     },
     {
+      "name": "lmx history",
+      "usage": "sudo lmx history [KIND] [--limit N] [--json]",
+      "about": "Show completed operations from the journal, newest first",
+      "details": null,
+      "privileges": "Read access to the system journal, as for `lmx logs`",
+      "args": [
+        {
+          "name": "KIND",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [
+            {
+              "name": "apply",
+              "about": "Builds of a mounted generation"
+            },
+            {
+              "name": "health",
+              "about": "Health checks of the booted generation"
+            },
+            {
+              "name": "finalize",
+              "about": "Removals of older generations after a healthy boot"
+            },
+            {
+              "name": "collect",
+              "about": "Collections of unreferenced store paths"
+            },
+            {
+              "name": "roots",
+              "about": "Reports of the garbage-collector roots"
+            }
+          ],
+          "about": "Restrict results to one kind of operation",
+          "details": null
+        },
+        {
+          "name": "--limit",
+          "short": null,
+          "value": "N",
+          "required": false,
+          "default": "20",
+          "values": [],
+          "about": "Maximum number of completed operations",
+          "details": null
+        },
+        {
+          "name": "--json",
+          "short": null,
+          "value": null,
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Answer with the JSON host contract instead of text",
+          "details": null
+        }
+      ],
+      "checks": []
+    },
+    {
       "name": "lmx logs",
-      "usage": "sudo lmx logs KIND [--previous]",
-      "about": "Show the output of the latest lmxd task of a kind, from the journal",
+      "usage": "sudo lmx logs KIND [--previous | --run ID]",
+      "about": "Show journal output for a specific run or the latest run of a kind",
       "details": null,
       "privileges": "Root, or membership in the `wheel` or `systemd-journal` group, which may read the journal of `lmxd`",
       "args": [
@@ -282,6 +433,16 @@
           "default": null,
           "values": [],
           "about": "Read the boot before the running one, such as the one that built the running generation",
+          "details": null
+        },
+        {
+          "name": "--run",
+          "short": null,
+          "value": "ID",
+          "required": false,
+          "default": null,
+          "values": [],
+          "about": "Find one run by ID across boots",
           "details": null
         }
       ],
@@ -507,7 +668,7 @@
     },
     {
       "status": 3,
-      "what": "`lmxd` is unavailable. Only `store reserve`, `apply`, `apply cancel` and `status --wait` need it"
+      "what": "`lmxd` is unavailable. Only `op`, `store reserve`, `apply`, `apply cancel` and `status --wait` need it"
     },
     {
       "status": 127,
