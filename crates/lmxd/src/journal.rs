@@ -1,51 +1,45 @@
-//! Task output in the journal.
-//!
-//! Every line carries the fields `LMX_TASK` and `LMX_KIND`, such as `system-apply-3` and
-//! `SystemApply`, by which `lmx logs` finds the runs of a kind, also after a reboot. `lmxd`
-//! writes its journal fields without a prefix.
-
-use solti::{
-    core::{TaskOutputEvent, TaskOutputSink},
-    model::{OutputEvent, StreamKind},
-};
-
+//! Preserve the task and kind fields consumed by `lmx logs` across boots.
 use crate::tasks::Kind;
+use solti::runtime::{OutputSink, Record, Stream};
 
-/// Logs every output line of every task: `journalctl -u lmx` shows what the tasks printed, as
-/// `journalctl -u limanix-store-guard` showed the platform guard's output.
-#[derive(Debug)]
-pub(crate) struct Journal;
+/// Inline journal route for a single execution, independent of the slot key.
+#[derive(Debug, Clone)]
+pub(crate) struct Journal {
+    /// Unique within one daemon lifetime.
+    task: String,
+    /// Stable public operation kind.
+    kind: Kind,
+}
 
-impl TaskOutputSink for Journal {
-    fn on_event(&self, event: &TaskOutputEvent) {
-        let task = event.task();
-        let kind = Kind::of_task(task.as_str()).map_or("", Kind::name);
-        match event.event() {
-            OutputEvent::Chunk(chunk) => {
-                let line = String::from_utf8_lossy(&chunk.line);
-                match chunk.stream {
-                    StreamKind::Stdout => {
-                        tracing::info!(target: "lmxd::task", lmx_task = %task, lmx_kind = kind, "{line}")
-                    }
-                    StreamKind::Stderr => {
-                        tracing::warn!(target: "lmxd::task", lmx_task = %task, lmx_kind = kind, "{line}")
-                    }
-                }
+impl Journal {
+    /// Bind this sink to an admitted task.
+    pub(crate) fn new(task: String, kind: Kind) -> Self {
+        Self { task, kind }
+    }
+
+    /// Publish one terminal record even for tasks with no output.
+    pub(crate) fn finished(&self, code: Option<i32>) {
+        let task = &self.task;
+        let kind = self.kind.name();
+        if let Some(code) = code {
+            tracing::info!(target:"lmxd::task",lmx_task=%task,lmx_kind=kind,exit_code=code,"task run finished with exit status {code}");
+        } else {
+            tracing::info!(target:"lmxd::task",lmx_task=%task,lmx_kind=kind,"task run finished");
+        }
+    }
+}
+
+impl OutputSink for Journal {
+    fn write(&self, record: Record<'_>) {
+        let task = &self.task;
+        let kind = self.kind.name();
+        let line = String::from_utf8_lossy(record.bytes);
+        match record.stream {
+            Stream::Stdout => {
+                tracing::info!(target:"lmxd::task",lmx_task=%task,lmx_kind=kind,"{line}")
             }
-            OutputEvent::RunFinished {
-                exit_code: Some(code),
-                ..
-            } => {
-                tracing::info!(
-                    target: "lmxd::task",
-                    lmx_task = %task,
-                    lmx_kind = kind,
-                    exit_code = code,
-                    "task run finished with exit status {code}"
-                );
-            }
-            OutputEvent::RunFinished { .. } => {
-                tracing::info!(target: "lmxd::task", lmx_task = %task, lmx_kind = kind, "task run finished");
+            Stream::Stderr | Stream::Message => {
+                tracing::warn!(target:"lmxd::task",lmx_task=%task,lmx_kind=kind,"{line}")
             }
             _ => {}
         }

@@ -1,103 +1,51 @@
-//! Copies of task output for `lmxd` itself.
-//!
-//! Solti's output stream is live: it begins when a subscriber arrives and misses what came before.
-//! `lmxd` needs every line of some of its tasks, such as the build its apply followers read, or the
-//! reason a health check failed. [`Tee`] wraps the publisher the runner writes to and copies the
-//! lines of the tasks someone listens to; registering before the task exists loses nothing.
+//! Receivers of process output for builds, health checks and finalization.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use crate::apply::Run;
+use solti::runtime::{Output, OutputSink, Record, Stream};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use solti::{
-    model::{StreamKind, TaskId},
-    runner::{
-        OutputChunkRef, OutputPublisher, OutputPublisherHandle, OutputSink, request_output_sink,
-    },
-};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-
-/// One line a task printed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Line {
-    /// Whether it came from standard error.
-    pub(crate) stderr: bool,
-    /// The line; invalid UTF-8 is replaced.
-    pub(crate) text: String,
-    /// Whether the end of a long line was cut.
-    pub(crate) truncated: bool,
-}
-
-/// Listeners of task output, by task name.
-#[derive(Debug, Default)]
-pub(crate) struct Capture {
-    /// Where the lines of each listened-to task go.
-    listeners: Mutex<HashMap<String, UnboundedSender<Line>>>,
+/// The owner selects one receiver in addition to the journal.
+pub(crate) enum Capture {
+    /// Store operations only write to the journal.
+    None,
+    /// Forward build output and report dropped lines to followers.
+    Build(Arc<Run>),
+    /// Keep the last diagnostic for the observer.
+    Diagnostic(LastLine),
 }
 
 impl Capture {
-    /// Receives the output of the task `name` from now on; call it before the task is created.
-    pub(crate) fn listen(&self, name: &str) -> UnboundedReceiver<Line> {
-        let (sender, receiver) = unbounded_channel();
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_owned(), sender);
-        receiver
-    }
-
-    /// Stops copying the output of the task `name`.
-    pub(crate) fn forget(&self, name: &str) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
-    }
-
-    /// Where the lines of the task `name` go, if someone listens.
-    fn listener(&self, name: &TaskId) -> Option<UnboundedSender<Line>> {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name.as_str())
-            .cloned()
+    /// Attach the receiver before starting the process.
+    pub(crate) fn output(&self) -> Output {
+        match self {
+            Self::None => Output::default(),
+            Self::Diagnostic(last) => Output::new(last.clone()),
+            Self::Build(run) => {
+                let run = Arc::clone(run);
+                Output::new(move |record: Record<'_>| run.forward(record))
+            }
+        }
     }
 }
 
-/// Output publisher that passes every line on and copies the lines of listened-to tasks.
-pub(crate) struct Tee {
-    /// The publisher the supervisor gave the runner.
-    pub(crate) inner: OutputPublisherHandle,
-    /// Listeners of task output.
-    pub(crate) capture: Arc<Capture>,
+/// Retain just the last nonempty process line, regardless of stream.
+#[derive(Clone, Default)]
+pub(crate) struct LastLine(Arc<Mutex<Option<String>>>);
+
+impl LastLine {
+    /// Take the diagnostic after task completion.
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
-impl OutputPublisher for Tee {
-    fn sink_for(&self, task_name: &TaskId, generation: u64, attempt: u32) -> Option<OutputSink> {
-        let inner = request_output_sink(&self.inner, task_name, generation, attempt);
-        let Some(listener) = self.capture.listener(task_name) else {
-            return inner;
-        };
-        Some(OutputSink::new_borrowed(
-            generation,
-            attempt,
-            move |chunk: OutputChunkRef<'_>| {
-                let stderr = chunk.stream() == StreamKind::Stderr;
-                if let Some(inner) = &inner {
-                    match (stderr, chunk.truncated()) {
-                        (false, false) => inner.stdout_line_bytes(chunk.line()),
-                        (false, true) => inner.stdout_line_bytes_truncated(chunk.line()),
-                        (true, false) => inner.stderr_line_bytes(chunk.line()),
-                        (true, true) => inner.stderr_line_bytes_truncated(chunk.line()),
-                    }
-                }
-                let _ = listener.send(Line {
-                    stderr,
-                    text: String::from_utf8_lossy(chunk.line()).into_owned(),
-                    truncated: chunk.truncated(),
-                });
-            },
-        ))
+impl OutputSink for LastLine {
+    fn write(&self, record: Record<'_>) {
+        if matches!(record.stream, Stream::Stdout | Stream::Stderr) {
+            let text = String::from_utf8_lossy(record.bytes);
+            if !text.trim().is_empty() {
+                *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.into_owned());
+            }
+        }
     }
 }
