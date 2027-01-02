@@ -11,9 +11,11 @@
 //! | `lmx info`            | facts  | kernel, guest disk, shared folders and failed units         |
 //! | `lmx welcome`         | caller | the summary an interactive shell shows when it starts       |
 //! | `lmx status`          | facts  | generations, disk, interfaces, failed units, and `lmxd`     |
+//! | `lmx op`              | owner  | list active operations, show one run or watch its progress  |
 //! | `lmx doctor`          | facts  | findings about the configuration, `lmxd` and generations    |
 //! | `lmx net check PORT`  | facts  | firewall rule, listener and process of a port               |
-//! | `lmx logs KIND`       | facts  | the latest run of an `lmxd` task kind, from the journal     |
+//! | `lmx history`         | facts  | completed operations in the journal                        |
+//! | `lmx logs KIND`       | facts  | journal output for the latest or a particular run          |
 //! | `lmx version`         | facts  | the binary version and the host contract it speaks          |
 //! | `lmx store reserve`   | owner  | room in the store before the host stops the VM, in `lmxd`   |
 //! | `lmx apply -g G`      | owner  | builds generation G for the next boot, in `lmxd`            |
@@ -67,10 +69,12 @@ mod dotfiles;
 mod findings;
 mod format;
 mod help;
+mod history;
 mod info;
 mod layout;
 mod logs;
 mod net;
+mod operations;
 mod output;
 mod owner;
 mod palette;
@@ -146,6 +150,7 @@ fn lmx(mut arguments: Vec<OsString>) -> io::Result<ExitCode> {
         Some(Command::Info) => info::run(&System::from_environment()),
         Some(Command::Welcome) => welcome::run(&System::from_environment()),
         Some(Command::Status(args)) => status::run(&System::from_environment(), &args),
+        Some(Command::Op(args)) => operations::run(&System::from_environment(), &args),
         Some(Command::Version(args)) => version::run(&args),
         Some(Command::Doctor(args)) => doctor::run(&System::from_environment(), &args),
         Some(Command::Net(NetCommand::Check(args))) => net::check(
@@ -158,9 +163,13 @@ fn lmx(mut arguments: Vec<OsString>) -> io::Result<ExitCode> {
             },
             args.output.json,
         ),
-        Some(Command::Logs(args)) => {
-            logs::run(&System::from_environment(), args.kind, args.previous)
-        }
+        Some(Command::History(args)) => history::run(&System::from_environment(), &args),
+        Some(Command::Logs(args)) => logs::run(
+            &System::from_environment(),
+            args.kind,
+            args.previous,
+            args.run.as_deref(),
+        ),
         Some(Command::Store(StoreCommand::Reserve(args))) => {
             store::reserve(&System::from_environment(), &args)
         }

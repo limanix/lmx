@@ -183,7 +183,9 @@ impl Store {
     /// Waits for the active collection, or starts one at `priority` and waits for it.
     pub(crate) async fn collect(&self, priority: Priority) -> Result<(), String> {
         let task = self.start(Operation::Collect(priority))?;
-        launch::finished(&task).await.map_err(|ended| ended.message)
+        launch::observe(&self.runner.runs, &task)
+            .await
+            .map_err(|ended| ended.message)
     }
 
     /// Starts the roots report; its output goes to the journal, nobody waits for it.
@@ -201,7 +203,8 @@ impl Store {
     fn start(&self, operation: Operation) -> Result<Job, String> {
         let number = self.created.fetch_add(1, Ordering::Relaxed) + 1;
         let name = format!("{}-{number}", operation.kind().task_prefix());
-        launch::start(&self.runner, &name, operation, Capture::None)
+        let run = self.runner.runs.prepare(&name, operation.kind(), None);
+        launch::start(&self.runner, &name, operation, Capture::None, &run)
     }
 }
 

@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Commands for use inside the VM, after `lmx help TOPIC`.
-const INSIDE: [(&str, &str); 11] = [
+const INSIDE: [(&str, &str); 13] = [
     (
         "lmx info",
         "Show the kernel, disk, shared folders, failed units.",
@@ -25,6 +25,14 @@ const INSIDE: [(&str, &str); 11] = [
     (
         "lmx status",
         "Show generations, disk and network; sudo shows more.",
+    ),
+    (
+        "lmx op",
+        "List active operations. Follow one with lmx op watch ID.",
+    ),
+    (
+        "sudo lmx history",
+        "Show completed operations across boots.",
     ),
     ("lmx doctor", "Find what is wrong and what to do about it."),
     (

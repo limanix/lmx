@@ -54,14 +54,22 @@ pub(crate) enum Command {
        lmx status --short
        lmx status --wait converged --generation GENERATION [--timeout DURATION] [--json]")]
     Status(StatusArgs),
+    /// List active lmxd operations or inspect a run by ID.
+    #[command(override_usage = "lmx op [--json]
+       lmx op show ID [--json]
+       lmx op watch ID [--output] [--json]")]
+    Op(OperationsArgs),
     /// Diagnose the configuration, lmxd and the generations, with what to do next.
     #[command(override_usage = "lmx doctor [--json]")]
     Doctor(OutputArgs),
     /// Check the network inside this VM.
     #[command(subcommand)]
     Net(NetCommand),
-    /// Show the output of the latest lmxd task of a kind, from the journal.
-    #[command(override_usage = "sudo lmx logs KIND [--previous]")]
+    /// Show completed operations from the journal, newest first.
+    #[command(override_usage = "sudo lmx history [KIND] [--limit N] [--json]")]
+    History(HistoryArgs),
+    /// Show journal output for a specific run or the latest run of a kind.
+    #[command(override_usage = "sudo lmx logs KIND [--previous | --run ID]")]
     Logs(LogsArgs),
     /// Show the lmx version and the host contract it speaks.
     #[command(override_usage = "lmx version [--json]")]
@@ -116,6 +124,47 @@ pub(crate) struct StatusArgs {
 pub(crate) enum Goal {
     /// The generation is booted, healthy and finalized.
     Converged,
+}
+
+/// Arguments of `lmx op`. Without a subcommand it lists active runs.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct OperationsArgs {
+    /// Inspect one run instead of listing active runs.
+    #[command(subcommand)]
+    pub(crate) command: Option<OperationsCommand>,
+    /// Output selection for the list.
+    #[command(flatten)]
+    pub(crate) output: OutputArgs,
+}
+
+/// Read-only queries for a single run.
+#[derive(Debug, Subcommand)]
+pub(crate) enum OperationsCommand {
+    /// Show one active or recently completed operation by run ID.
+    #[command(override_usage = "lmx op show ID [--json]")]
+    Show(RunArgs),
+    /// Follow an existing operation until it ends. Disconnecting leaves it running.
+    #[command(override_usage = "lmx op watch ID [--output] [--json]")]
+    Watch {
+        /// The run to follow and how to display it.
+        #[command(flatten)]
+        run: RunArgs,
+        /// Include live process output. Requires root.
+        #[arg(long)]
+        output: bool,
+    },
+}
+
+/// Selection shared by `op show` and `op watch`.
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// Run ID from lmx op.
+    #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub(crate) id: String,
+    /// Output selection.
+    #[command(flatten)]
+    pub(crate) output: OutputArgs,
 }
 
 /// Arguments of `lmx apply`.
@@ -177,6 +226,36 @@ pub(crate) struct NetCheckArgs {
     pub(crate) output: OutputArgs,
 }
 
+/// Arguments of `lmx history`.
+#[derive(Debug, Args)]
+pub(crate) struct HistoryArgs {
+    /// Restrict results to one kind of operation.
+    #[arg(value_enum)]
+    pub(crate) kind: Option<LogKind>,
+    /// Maximum number of completed operations.
+    #[arg(long, default_value_t = 20, value_name = "N", value_parser = positive_limit)]
+    pub(crate) limit: usize,
+    /// Output selection.
+    #[command(flatten)]
+    pub(crate) output: OutputArgs,
+}
+
+/// A positive journal record count.
+fn positive_limit(value: &str) -> Result<usize, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or("expected a positive integer")
+}
+
+/// Accept only IDs produced by the daemon as journal selectors.
+fn run_id(value: &str) -> Result<String, &'static str> {
+    lmx_model::valid_run_id(value)
+        .then(|| value.to_owned())
+        .ok_or("expected a run ID from lmx op or lmx history")
+}
+
 /// Arguments of `lmx logs`.
 #[derive(Debug, Args)]
 pub(crate) struct LogsArgs {
@@ -186,6 +265,9 @@ pub(crate) struct LogsArgs {
     /// Read the boot before the running one, such as the one that built the running generation.
     #[arg(long)]
     pub(crate) previous: bool,
+    /// Find one run by ID across boots.
+    #[arg(long, value_name = "ID", conflicts_with = "previous", value_parser = run_id)]
+    pub(crate) run: Option<String>,
 }
 
 /// Kinds of `lmxd` tasks whose output `lmx logs` shows.
@@ -319,6 +401,30 @@ mod tests {
         assert_eq!(duration("1h"), Ok(Duration::from_secs(3600)));
         for invalid in ["", "0s", "m", "10 m", "1.5h", "-1s", "10d"] {
             assert!(duration(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn operations_take_a_run_id_only_with_show_or_watch() {
+        let cli = Cli::try_parse_from(["lmx", "op", "watch", "r1", "--output", "--json"])
+            .expect("watch a run");
+        let Some(Command::Op(OperationsArgs {
+            command: Some(OperationsCommand::Watch { run, output }),
+            ..
+        })) = cli.command
+        else {
+            panic!("not a watch");
+        };
+        assert_eq!(run.id, "r1");
+        assert!(output && run.output.json);
+        for args in [
+            &["op", "show", ""][..],
+            &["op", "watch"],
+            &["op", "show", "r1", "--output"],
+            &["op", "--output"],
+            &["op", "--json", "show", "r1"],
+        ] {
+            assert!(Cli::try_parse_from(["lmx"].into_iter().chain(args.iter().copied())).is_err());
         }
     }
 

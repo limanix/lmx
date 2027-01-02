@@ -69,6 +69,10 @@ pub struct ErrorBody {
 pub enum ErrorCode {
     /// `lmxd` is not reachable.
     OwnerUnavailable,
+    /// The owner has no operation with this run ID.
+    OperationNotFound,
+    /// The guest journal could not be read.
+    JournalUnavailable,
     /// `nixos-rebuild` failed for the requested generation.
     ApplyBuildFailed,
     /// The operation was cancelled by an explicit request.
@@ -98,6 +102,8 @@ impl ErrorCode {
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
+            Self::OperationNotFound => "operation.not_found",
+            Self::JournalUnavailable => "journal.unavailable",
             Self::OwnerUnavailable => "owner.unavailable",
             Self::ApplyBuildFailed => "apply.build_failed",
             Self::ApplyCancelled => "apply.cancelled",
@@ -117,6 +123,8 @@ impl ErrorCode {
     #[must_use]
     pub fn from_wire(name: &str) -> Self {
         match name {
+            "operation.not_found" => Self::OperationNotFound,
+            "journal.unavailable" => Self::JournalUnavailable,
             "owner.unavailable" => Self::OwnerUnavailable,
             "apply.build_failed" => Self::ApplyBuildFailed,
             "apply.cancelled" => Self::ApplyCancelled,

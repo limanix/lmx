@@ -25,6 +25,7 @@ use crate::{
     capture::{Capture, LastLine},
     launch::{self, Tasks},
     paths::{self, MOUNT_READ, Paths},
+    runs::Tracked,
     store::Store,
     tasks::{Kind, Operation, Priority},
 };
@@ -193,10 +194,15 @@ impl Observer {
         self.set_finalize(Finalize::Running);
         let task = self.name(Kind::SystemFinalize);
         let kind = Kind::SystemFinalize.name();
-        match self.run(&task, Operation::Finalize).await {
+        let run = self
+            .runner
+            .runs
+            .prepare(&task, Kind::SystemFinalize, Some(&generation));
+        match self.run(&task, Operation::Finalize, &run).await {
             Ok(()) => {
                 tracing::info!(
                     lmx_task = task,
+                    lmx_run_id = %run.id,
                     lmx_kind = kind,
                     lmx_generation = generation,
                     "finalized generation {generation}"
@@ -211,6 +217,7 @@ impl Observer {
             Err(reason) => {
                 tracing::warn!(
                     lmx_task = task,
+                    lmx_run_id = %run.id,
                     lmx_kind = kind,
                     lmx_generation = generation,
                     reason,
@@ -229,9 +236,23 @@ impl Observer {
     /// A failed check is logged under the check's task name, also when it failed before the task.
     async fn check(&self, generation: &str) -> Health {
         let task = self.name(Kind::SystemHealth);
+        let run = self
+            .runner
+            .runs
+            .prepare(&task, Kind::SystemHealth, Some(generation));
         let health = match self.mounts() {
-            Err(reason) => Health::Unhealthy(reason),
-            Ok(()) => match self.run(&task, Operation::Health).await {
+            Err(reason) => {
+                // Missing mounts end the check before any process can start.
+                self.runner.runs.admit(&run);
+                self.runner.runs.finish(
+                    &task,
+                    lmx_model::RunState::Failed,
+                    Some(lmx_model::ErrorCode::SystemDegraded),
+                    None,
+                );
+                Health::Unhealthy(reason)
+            }
+            Ok(()) => match self.run(&task, Operation::Health, &run).await {
                 Ok(()) => Health::Healthy,
                 Err(reason) => Health::Unhealthy(reason),
             },
@@ -239,6 +260,7 @@ impl Observer {
         if let Health::Unhealthy(reason) = &health {
             tracing::warn!(
                 lmx_task = task,
+                lmx_run_id = %run.id,
                 lmx_kind = Kind::SystemHealth.name(),
                 lmx_generation = generation,
                 "generation {generation} is unhealthy: {reason}"
@@ -267,15 +289,21 @@ impl Observer {
 
     /// A failed operation reports the last nonempty diagnostic or
     /// why it ended.
-    async fn run(&self, name: &str, operation: Operation) -> Result<(), String> {
+    async fn run(
+        &self,
+        name: &str,
+        operation: Operation,
+        run: &Arc<Tracked>,
+    ) -> Result<(), String> {
         let last = LastLine::default();
         let task = launch::start(
             &self.runner,
             name,
             operation,
             Capture::Diagnostic(last.clone()),
+            run,
         )?;
-        launch::finished(&task)
+        launch::observe(&self.runner.runs, &task)
             .await
             .map_err(|ended| last.take().unwrap_or(ended.message))
     }

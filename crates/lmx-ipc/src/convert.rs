@@ -2,7 +2,7 @@
 
 use lmx_model::{
     Apply, ApplyEvent, ApplyPhase, ApplyState, CancelApply, Condition, DiskUsage, ErrorBody,
-    ErrorCode, Operation, OutputStream, Owner, Reserve,
+    ErrorCode, Operation, OutputStream, Owner, Reserve, RunState, RunSummary, WatchEvent,
 };
 use serde_json::{Map, Value};
 
@@ -151,12 +151,96 @@ pub fn reserve_outcome(
     }
 }
 
-/// Wire name of an apply phase.
-const fn phase_name(phase: ApplyPhase) -> &'static str {
-    match phase {
-        ApplyPhase::Environment => "environment",
-        ApplyPhase::Reserve => "reserve",
-        ApplyPhase::Build => "build",
+impl From<RunSummary> for proto::RunSummary {
+    fn from(run: RunSummary) -> Self {
+        Self {
+            run_id: run.run_id,
+            task: run.task,
+            kind: run.kind,
+            generation: run.generation,
+            state: run.state.as_str().to_owned(),
+            step: run.step.map(|step| step.as_str().to_owned()),
+            started_at: run.started_at,
+            duration_ms: run.duration_ms,
+            error_code: run.error_code.map(|code| code.as_str().to_owned()),
+            exit_code: run.exit_code,
+        }
+    }
+}
+
+impl TryFrom<proto::RunSummary> for RunSummary {
+    type Error = InvalidAnswer;
+
+    fn try_from(run: proto::RunSummary) -> Result<Self, Self::Error> {
+        let state = [
+            RunState::Pending,
+            RunState::Running,
+            RunState::Success,
+            RunState::Failed,
+            RunState::Cancelled,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == run.state)
+        .ok_or(InvalidAnswer("a known operation state"))?;
+        Ok(Self {
+            run_id: run.run_id,
+            task: run.task,
+            kind: run.kind,
+            generation: run.generation,
+            state,
+            step: run
+                .step
+                .as_deref()
+                .map(|name| phase(name).ok_or(InvalidAnswer("a known apply phase")))
+                .transpose()?,
+            started_at: run.started_at,
+            duration_ms: run.duration_ms,
+            error_code: run.error_code.as_deref().map(ErrorCode::from_wire),
+            exit_code: run.exit_code,
+        })
+    }
+}
+
+impl From<WatchEvent> for proto::WatchEvent {
+    fn from(event: WatchEvent) -> Self {
+        use proto::watch_event::Event;
+        let event = match event {
+            WatchEvent::Snapshot { operation } => Event::Snapshot(operation.into()),
+            WatchEvent::Output {
+                stream,
+                line,
+                truncated,
+            } => Event::Output(proto::OutputLine {
+                stderr: stream == OutputStream::Stderr,
+                line: line.into_bytes(),
+                truncated,
+            }),
+            WatchEvent::Lagged { skipped } => Event::Lagged(skipped),
+        };
+        Self { event: Some(event) }
+    }
+}
+
+impl TryFrom<proto::WatchEvent> for WatchEvent {
+    type Error = InvalidAnswer;
+
+    fn try_from(event: proto::WatchEvent) -> Result<Self, Self::Error> {
+        use proto::watch_event::Event;
+        Ok(match event.event.ok_or(InvalidAnswer("a watch event"))? {
+            Event::Snapshot(run) => Self::Snapshot {
+                operation: run.try_into()?,
+            },
+            Event::Output(output) => Self::Output {
+                stream: if output.stderr {
+                    OutputStream::Stderr
+                } else {
+                    OutputStream::Stdout
+                },
+                line: String::from_utf8_lossy(&output.line).into_owned(),
+                truncated: output.truncated,
+            },
+            Event::Lagged(skipped) => Self::Lagged { skipped },
+        })
     }
 }
 
@@ -168,7 +252,7 @@ fn phase(name: &str) -> Option<ApplyPhase> {
         ApplyPhase::Build,
     ]
     .into_iter()
-    .find(|phase| phase_name(*phase) == name)
+    .find(|phase| phase.as_str() == name)
 }
 
 /// Wire name of an apply state.
@@ -190,7 +274,7 @@ impl From<ApplyEvent> for proto::ApplyEvent {
     fn from(event: ApplyEvent) -> Self {
         use proto::apply_event::Event;
         let event = match event {
-            ApplyEvent::Phase { phase } => Event::Phase(phase_name(phase).to_owned()),
+            ApplyEvent::Phase { phase } => Event::Phase(phase.as_str().to_owned()),
             ApplyEvent::Output {
                 stream,
                 line,
@@ -299,6 +383,25 @@ mod tests {
         inodes: 4,
         bytes: 1,
     };
+
+    #[test]
+    fn watch_events_survive_the_wire() {
+        let stream = include_str!("../../../contract/v1/op-watch.jsonl");
+        let mut lines = stream.lines();
+        let last: lmx_model::Envelope<RunSummary> =
+            serde_json::from_str(lines.next_back().unwrap()).unwrap();
+        for event in lines
+            .map(|line| serde_json::from_str::<WatchEvent>(line).unwrap())
+            .chain([WatchEvent::Snapshot {
+                operation: last.data.unwrap(),
+            }])
+        {
+            let wire = proto::WatchEvent::from(event.clone());
+            assert_eq!(WatchEvent::try_from(wire), Ok(event));
+        }
+        assert!(WatchEvent::try_from(proto::WatchEvent::default()).is_err());
+        assert!(RunSummary::try_from(proto::RunSummary::default()).is_err());
+    }
 
     #[test]
     fn owner_state_survives_the_wire() {

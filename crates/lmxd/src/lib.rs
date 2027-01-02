@@ -16,6 +16,7 @@
 //! | `paths`       | guest locations below a system root                                    |
 //! | `owner`       | the `lmx.v1.Owner` gRPC service                                        |
 //! | `auth`        | caller identity from peer credentials, and who may do what             |
+//! | `runs`        | operation snapshots, live subscriptions and recent results             |
 //! | `journal`     | task output in the daemon's log                                        |
 //! | `daemon`      | startup, serving the socket, and the stopping order                    |
 //!
@@ -34,6 +35,7 @@ mod launch;
 mod observer;
 mod owner;
 mod paths;
+mod runs;
 mod store;
 mod tasks;
 

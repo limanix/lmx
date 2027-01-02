@@ -7,6 +7,10 @@ package lmx.v1;
 service Owner {
   // What `lmxd` is doing and which conditions hold. Open to every caller.
   rpc Status(StatusRequest) returns (StatusResponse);
+  // Read active operations, or one active or recently completed run.
+  rpc Operations(OperationsRequest) returns (OperationsResponse);
+  // Follow an existing run without starting or cancelling work. Output requires root.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
   // Collects unreferenced store paths when free space is low. Root only.
   rpc Reserve(ReserveRequest) returns (ReserveResponse);
   // Builds the mounted generation for the next boot and streams its progress. Root only.
@@ -70,6 +74,43 @@ message StatusResponse {
   repeated Condition conditions = 2;
   // Operations `lmxd` has accepted and not finished.
   repeated Operation operations = 3;
+}
+
+// An empty ID lists active operations. A nonempty ID selects exactly one run.
+message OperationsRequest {
+  string run_id = 1;
+}
+
+message OperationsResponse {
+  repeated RunSummary operations = 1;
+}
+
+// Elapsed time includes queue time. Only terminal summaries carry failure details.
+message RunSummary {
+  string run_id = 1;
+  string task = 2;
+  string kind = 3;
+  optional string generation = 4;
+  string state = 5;
+  optional string step = 6;
+  uint64 started_at = 7;
+  uint64 duration_ms = 8;
+  optional string error_code = 9;
+  optional int32 exit_code = 10;
+}
+
+message WatchRequest {
+  string run_id = 1;
+  bool output = 2;
+}
+
+// The first and last messages are snapshots. A completed run needs only one.
+message WatchEvent {
+  oneof event {
+    RunSummary snapshot = 1;
+    OutputLine output = 2;
+    uint64 lagged = 3;
+  }
 }
 
 // Input of `Reserve`.

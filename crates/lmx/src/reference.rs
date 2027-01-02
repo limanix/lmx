@@ -22,11 +22,17 @@ const COMMAND_CHECKS: [(&str, &[CheckId]); 2] = [
 
 const OWNER_OPERATION: &str = "Root, with `sudo`, and a running `lmxd`";
 
-const PRIVILEGES: [(&str, &str); 8] = [
+const PRIVILEGES: [(&str, &str); 12] = [
     (
         "lmx status",
         "Nothing. With `sudo` it also reads the generation the Mac selected; `--wait` needs a \
          running `lmxd`",
+    ),
+    ("lmx op", "A running `lmxd`"),
+    ("lmx op show", "A running `lmxd`"),
+    (
+        "lmx op watch",
+        "A running `lmxd`. Only root may use `--output`",
     ),
     (
         "lmx doctor",
@@ -35,6 +41,10 @@ const PRIVILEGES: [(&str, &str); 8] = [
     (
         "lmx net check",
         "Nothing. With `sudo` it also sees the processes of other users",
+    ),
+    (
+        "lmx history",
+        "Read access to the system journal, as for `lmx logs`",
     ),
     (
         "lmx logs",
@@ -59,7 +69,7 @@ const EXIT_STATUSES: [(u8, &str); 6] = [
     (output::USAGE, "Usage error"),
     (
         output::UNAVAILABLE,
-        "`lmxd` is unavailable. Only `store reserve`, `apply`, `apply cancel` and \
+        "`lmxd` is unavailable. Only `op`, `store reserve`, `apply`, `apply cancel` and \
          `status --wait` need it",
     ),
     (
