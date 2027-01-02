@@ -1,6 +1,7 @@
-//! Versioned envelope of every `--json` answer.
+//! Versioned envelope of `--json` responses.
 //!
-//! The LimaNix host reads one envelope from standard output per command:
+//! One-shot commands and finite streams end with a response. A listener watch carries the
+//! contract version on its initial snapshot and writes an envelope only on failure.
 //!
 //! ```text
 //! {"contract": 1, "ok": true,  "data": {…}}
@@ -73,6 +74,8 @@ pub enum ErrorCode {
     OperationNotFound,
     /// The guest journal could not be read.
     JournalUnavailable,
+    /// The guest socket tables could not be read or decoded.
+    ListenersUnavailable,
     /// `nixos-rebuild` failed for the requested generation.
     ApplyBuildFailed,
     /// The operation was cancelled by an explicit request.
@@ -104,6 +107,7 @@ impl ErrorCode {
         match self {
             Self::OperationNotFound => "operation.not_found",
             Self::JournalUnavailable => "journal.unavailable",
+            Self::ListenersUnavailable => "listeners.unavailable",
             Self::OwnerUnavailable => "owner.unavailable",
             Self::ApplyBuildFailed => "apply.build_failed",
             Self::ApplyCancelled => "apply.cancelled",
@@ -125,6 +129,7 @@ impl ErrorCode {
         match name {
             "operation.not_found" => Self::OperationNotFound,
             "journal.unavailable" => Self::JournalUnavailable,
+            "listeners.unavailable" => Self::ListenersUnavailable,
             "owner.unavailable" => Self::OwnerUnavailable,
             "apply.build_failed" => Self::ApplyBuildFailed,
             "apply.cancelled" => Self::ApplyCancelled,
@@ -206,6 +211,7 @@ mod tests {
     fn error_codes_keep_their_wire_names() {
         for (code, name) in [
             (ErrorCode::OwnerUnavailable, "owner.unavailable"),
+            (ErrorCode::ListenersUnavailable, "listeners.unavailable"),
             (ErrorCode::ApplyBuildFailed, "apply.build_failed"),
             (ErrorCode::ApplyCancelled, "apply.cancelled"),
             (

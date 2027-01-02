@@ -1,0 +1,1 @@
+{"contract":1,"ok":true,"data":{"listeners":[{"protocol":"tcp","address":"127.0.0.1","port":3000,"inode":4201,"uid":1000,"user":"dev","processes":[{"pid":42,"command":"node"}],"processes_complete":true}]}}

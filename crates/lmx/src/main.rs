@@ -14,6 +14,7 @@
 //! | `lmx op`              | owner  | list active operations, show one run or watch its progress  |
 //! | `lmx doctor`          | facts  | findings about the configuration, `lmxd` and generations    |
 //! | `lmx net check PORT`  | facts  | firewall rule, listener and process of a port               |
+//! | `lmx net listeners`   | facts  | listening sockets, their processes and changes over time    |
 //! | `lmx history`         | facts  | completed operations in the journal                        |
 //! | `lmx logs KIND`       | facts  | journal output for the latest or a particular run          |
 //! | `lmx version`         | facts  | the binary version and the host contract it speaks          |
@@ -72,6 +73,7 @@ mod help;
 mod history;
 mod info;
 mod layout;
+mod listeners;
 mod logs;
 mod net;
 mod operations;
@@ -163,6 +165,9 @@ fn lmx(mut arguments: Vec<OsString>) -> io::Result<ExitCode> {
             },
             args.output.json,
         ),
+        Some(Command::Net(NetCommand::Listeners(args))) => {
+            listeners::run(&System::from_environment(), &args)
+        }
         Some(Command::History(args)) => history::run(&System::from_environment(), &args),
         Some(Command::Logs(args)) => logs::run(
             &System::from_environment(),

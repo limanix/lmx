@@ -1,0 +1,4 @@
+{"event":"snapshot","contract":1,"listeners":[{"protocol":"tcp","address":"127.0.0.1","port":3000,"inode":4201,"uid":1000,"user":"dev","processes":[{"pid":42,"command":"node"}],"processes_complete":true}]}
+{"event":"listening","protocol":"udp","address":"::1","port":5353,"inode":4202,"uid":1000,"user":"dev","processes":[{"pid":81,"command":"example"}],"processes_complete":true}
+{"event":"changed","protocol":"tcp","address":"127.0.0.1","port":3000,"inode":4201,"uid":1000,"user":"dev","processes":[{"pid":42,"command":"node"},{"pid":84,"command":"node"}],"processes_complete":true}
+{"event":"closed","protocol":"udp","address":"::1","port":5353,"inode":4202,"uid":1000,"user":"dev","processes":[{"pid":81,"command":"example"}],"processes_complete":true}

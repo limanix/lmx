@@ -1,7 +1,7 @@
 # Host contract
 
 Version 1 of the JSON interface between the LimaNix client and `lmx`. The client
-runs `sudo lmx <command> --json` over management SSH.
+runs `lmx` commands over management SSH, using `sudo` for privileged access.
 
 For command usage, see the [lmx guide](https://docs.limanix.dev/inside/lmx) and
 [command reference](https://docs.limanix.dev/reference/lmx).
@@ -21,10 +21,12 @@ Most commands return one JSON object on one line:
   optional.
 - In status, `null` means unavailable; `[]` means a known empty list. A missing
   generation marker also gives `null`, without a problem record.
-- A command that returns no envelope has failed.
+- A one-shot command that returns no envelope has failed.
 
 `lmx apply --follow --json` and `lmx op watch ID --json` return events followed
 by the final response. See [Apply](#apply) and [Operations](#operations).
+`lmx net listeners --watch --json` opens a continuous
+[listener stream](#network-listeners) with a versioned initial snapshot.
 
 ## Commands and examples
 
@@ -45,6 +47,8 @@ tests.
 | `apply cancel -g GENERATION` | `cancelled`: whether a matching apply was running | [Cancelled](v1/apply-cancel.json) |
 | `doctor` | `checks` with findings and hints | [Doctor](v1/doctor.json) |
 | `net check PORT` | `port`, `protocol` and `checks` | [Port check](v1/net-check.json) |
+| `net listeners` | Listening sockets and visible processes | [Snapshot](v1/net-listeners.json) |
+| `net listeners --watch` | Initial snapshot followed by changes | [Stream](v1/net-listeners-watch.jsonl) |
 | `version` | Binary `version` and `contract` version | [Version](v1/version.json) |
 
 `doctor` and `net check` use the same check records: `check`, `status`,
@@ -52,6 +56,48 @@ tests.
 Only `failed` makes the command exit with status 1; `unknown` means the caller
 lacks permission to check. Their successful JSON envelope still carries the
 findings in `data.checks`.
+
+## Network listeners
+
+`lmx net listeners --json` returns `data.listeners`, one entry per TCP socket in
+`LISTEN` or UDP socket without a peer. An empty list means no such sockets were
+found. The command reads the guest's `/proc` directly and works without `lmxd`.
+Use `lmx net check PORT` to diagnose access from the Mac.
+
+| Field | Meaning |
+| -- | -- |
+| `protocol`, `address`, `port` | `tcp` or `udp`, local IPv4 or IPv6 address and port. Wildcard addresses stay `0.0.0.0` or `::` |
+| `inode` | Socket inode, distinguishing sockets bound to the same address and port |
+| `uid`, `user` | Socket creator's UID and name from `/etc/passwd`, or `null` for an unknown name |
+| `processes` | Visible holders in PID order, each with `pid` and `command` (the process name, or `null` if unavailable) |
+| `processes_complete` | False if the process scan was incomplete or a holder's name could not be read |
+
+The scan uses the caller's permissions. If it cannot inspect a process's file
+descriptors, every socket gets `processes_complete: false`. If only a process
+name is unavailable, this affects just the sockets held by that process. In text
+output, `?` marks incomplete information. Use `sudo lmx net listeners` to see
+processes owned by other users.
+
+### Watching listeners
+
+`lmx net listeners --watch --json` writes JSON Lines. Read the first `snapshot`
+event, check `contract` and replace the local view with `listeners`. Each
+subsequent event contains the fields of a single listener. Match sockets by
+`(protocol, port, address, inode)` within this stream.
+
+- `listening` adds a newly observed socket.
+- `changed` replaces its details, for example when a worker inherits the socket.
+- `closed` removes the socket and carries its last known details.
+
+The command samples once per second. It emits closures before additions, stays
+silent between changes and can miss sockets that open and close between samples.
+Each connection starts with a fresh snapshot. There is no final success
+response.
+
+Missing IPv6 tables are allowed. If a required table is missing or a table
+cannot be read or parsed, the command emits a `listeners.unavailable` error
+envelope and exits with status 1. A failed sample produces no changes. After a
+disconnect or failure, restart the watch and replace the local view.
 
 ## Status and convergence
 

@@ -2,11 +2,13 @@
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -85,6 +87,10 @@ const JOURNAL: &str = concat!(
 const TCP: &str = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 100 0 0 10 0
+";
+
+const EMPTY_UDP: &str = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
 ";
 
 const MOUNTINFO: &str = "\
@@ -966,10 +972,10 @@ fn doctor_without_lmxd_reports_the_owner_and_reads_the_markers() {
     assert_eq!(String::from_utf8_lossy(&short.stdout), "lmxd?\n");
 }
 
-#[test]
-fn net_check_finds_a_listener_that_only_the_guest_reaches() {
+fn listening_guest() -> Guest {
     let guest = Guest::new();
     guest.write("proc/net/tcp", TCP);
+    guest.write("proc/net/udp", EMPTY_UDP);
     guest.write("proc/4242/comm", "python3\n");
     fs::create_dir_all(guest.path("proc/4242/fd")).expect("create fd");
     symlink("socket:[4242]", guest.path("proc/4242/fd/3")).expect("link the socket");
@@ -977,7 +983,12 @@ fn net_check_finds_a_listener_that_only_the_guest_reaches() {
         "etc/passwd",
         "root:x:0:0::/root:/bin/sh\ndev:x:1000:100::/home/dev:/bin/sh\n",
     );
+    guest
+}
 
+#[test]
+fn net_check_finds_a_listener_that_only_the_guest_reaches() {
+    let guest = listening_guest();
     let output = guest.lmx(&["net", "check", "8080", "--json"], &guest.config());
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let answer: Value = serde_json::from_slice(&output.stdout).expect("one JSON answer");
@@ -1006,6 +1017,109 @@ fn net_check_finds_a_listener_that_only_the_guest_reaches() {
             ]
         })
     );
+}
+
+#[test]
+fn net_listeners_reports_each_socket_with_its_visible_processes() {
+    let guest = listening_guest();
+    guest.write(
+        "proc/net/udp6",
+        "sl local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode ref pointer drops\n\
+         0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000 999 0 7654 2 0 0\n",
+    );
+    let output = guest.lmx(&["net", "listeners", "--json"], &guest.config());
+    assert_eq!(
+        answer(&output),
+        json!({"contract": 1, "ok": true, "data": {"listeners": [
+            {"protocol":"tcp", "address":"127.0.0.1", "port":8080, "inode":4242, "uid":1000,
+             "user":"dev", "processes":[{"pid":4242, "command":"python3"}], "processes_complete":true},
+            {"protocol":"udp", "address":"::1", "port":8080, "inode":7654, "uid":999,
+             "user":null, "processes":[], "processes_complete":true}
+        ]}})
+    );
+
+    let output = guest.lmx(&["net", "listeners"], &guest.config());
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut rows = text.lines();
+    assert_eq!(
+        rows.next()
+            .expect("header")
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["PROTO", "ADDRESS", "PORT", "PROCESS", "USER"]
+    );
+    let tcp = rows.next().expect("TCP row");
+    for item in ["tcp", "127.0.0.1", "8080", "python3", "4242", "dev"] {
+        assert!(tcp.contains(item), "{tcp}");
+    }
+    assert!(rows.next().expect("UDP row").contains("::1"), "{text}");
+}
+
+#[test]
+fn net_listeners_distinguishes_empty_tables_from_a_failed_read() {
+    let guest = Guest::new();
+    guest.write("proc/net/udp", EMPTY_UDP);
+    let output = guest.lmx(&["net", "listeners", "--json"], &guest.config());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stdout).expect("error answer");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["error"]["code"], "listeners.unavailable");
+
+    guest.write("proc/net/tcp", TCP.lines().next().expect("TCP header"));
+    let output = guest.lmx(&["net", "listeners", "--json"], &guest.config());
+    assert_eq!(answer(&output)["data"]["listeners"], json!([]));
+    let output = guest.lmx(&["net", "listeners"], &guest.config());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"No listening sockets.\n");
+}
+
+#[test]
+fn net_listeners_watch_streams_changes_and_stops_on_a_table_error() {
+    let guest = Guest::new();
+    guest.write("proc/net/tcp", TCP.lines().next().expect("TCP header"));
+    guest.write("proc/net/udp", EMPTY_UDP);
+    guest.write("proc/net/new", TCP);
+    let mut child = guest
+        .command(&["net", "listeners", "--watch", "--json"], &guest.config())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("watch listeners");
+    let mut lines = BufReader::new(child.stdout.take().expect("watch stdout")).lines();
+    let mut next = || -> Value {
+        let line = lines.next().expect("another event").expect("watch line");
+        serde_json::from_str(&line).expect("one JSON event")
+    };
+    thread::scope(|scope| {
+        // Bound even a read blocked waiting for a missing event and reap the watcher.
+        let waiter = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().expect("watch status").is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            child.wait().expect("reap watch")
+        });
+        assert_eq!(
+            next(),
+            json!({"event":"snapshot","contract":1,"listeners":[]})
+        );
+        fs::rename(guest.path("proc/net/new"), guest.path("proc/net/tcp")).expect("publish TCP");
+        assert_eq!(
+            next(),
+            json!({"event":"listening", "protocol":"tcp", "address":"127.0.0.1", "port":8080,
+                   "inode":4242, "uid":1000, "user":null, "processes":[], "processes_complete":true})
+        );
+        fs::remove_file(guest.path("proc/net/tcp")).expect("lose the TCP table");
+        let failure = next();
+        assert_eq!(failure["ok"], false);
+        assert_eq!(failure["error"]["code"], "listeners.unavailable");
+        assert_eq!(waiter.join().expect("watch finished").code(), Some(1));
+    });
+    assert!(lines.next().is_none(), "no spurious close on a failed read");
 }
 
 #[test]
